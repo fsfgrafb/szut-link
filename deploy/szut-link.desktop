@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=szut-link
+Comment=Connect to a szut-link node
+Exec=szut-link-gui
+Icon=network-vpn
+Terminal=false
+Categories=Network;

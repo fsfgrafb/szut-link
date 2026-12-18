@@ -1,0 +1,22 @@
+/target/
+__pycache__/
+*.log
+/dist/
+
+# Local lab tests and authentication state
+/.ruff_cache/
+/tools/bench/
+/tools/t0/*
+!/tools/t0/echo.py
+!/tools/t0/stress.py
+*.pyc
+*.jsonl
+*.cookie
+*.pem
+*.key
+.env
+.env.*
+/client.toml
+/server.toml
+/logs/
+/state/

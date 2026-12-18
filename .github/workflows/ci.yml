@@ -1,0 +1,95 @@
+name: Debian CI
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    container: rust:bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build -p szut-link --bin szut-link-server --no-default-features --locked
+      - run: cargo build --workspace --release --locked
+      - run: bash deploy/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: szut-link-linux-amd64
+          path: dist/
+  desktop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb xauth
+      - run: xvfb-run -a /usr/bin/python3 gui/test_client.py
+  linux-tun:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: szut-link-linux-amd64
+      - run: |
+          sha256sum -c SHA256SUMS
+          for pkg in *.deb; do dpkg-deb --info "$pkg"; done
+          tar xzf szut-link-linux-amd64.tar.gz
+          sudo modprobe tun || test -c /dev/net/tun
+          cd usr/local/bin
+          sudo timeout 60 bash "$GITHUB_WORKSPACE/tools/netns.sh"
+          sudo SZUT_MODE=split timeout 60 bash "$GITHUB_WORKSPACE/tools/netns.sh"
+  echo-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install websockets==15.0.1
+      - run: |
+          python tools/t0/echo.py &
+          trap 'kill "$!"' EXIT
+          sleep 1
+          python tools/t0/stress.py --levels 1 16 64 --rounds 20
+  release:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [check, desktop, linux-tun, echo-smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: szut-link-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: szut-link-linux-amd64
+          path: dist
+      - name: Publish verified binaries once per version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/link/Cargo.toml","rb"))["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag already exists, skipping."
+            exit 0
+          fi
+          cd dist
+          sha256sum -c SHA256SUMS
+          gh release create "$tag" --target "$GITHUB_SHA" --title "szut-link $tag" --generate-notes \
+            "szut-link_${version}_amd64.deb" "szut-link-server_${version}_amd64.deb" \
+            "szut-link-gui_${version}_all.deb" szut-link-linux-amd64.tar.gz SHA256SUMS

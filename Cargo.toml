@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/routes", "crates/stack-probe", "crates/config","crates/link"]
+resolver = "3"

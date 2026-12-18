@@ -1,0 +1,14 @@
+[Unit]
+Description=szut-link server
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+LogsDirectory=szut-link-server
+ExecStart=/usr/local/bin/szut-link-server
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
