@@ -36,7 +36,7 @@ Windows 本次环境中 Python 的 monotonic 时钟出现约 16 ms 的量化误�
 
 ## 传输预试验
 
-tools/t0/fixture.py 与 compare.py 使用节点本地 UDP 回环，WebSocket 携带每秒 100 个 128 字节报文，持续 10 秒。混合轮同时以 32 个在途请求拉取约 32.5 MiB 固定数据，下载完成后继续采样。每轮 1000 个报文全部收到。以下为毫秒。
+tools/test/fixture.py 与 compare.py 使用节点本地 UDP 回环，WebSocket 携带每秒 100 个 128 字节报文，持续 10 秒。混合轮同时以 32 个在途请求拉取约 32.5 MiB 固定数据，下载完成后继续采样。每轮 1000 个报文全部收到。以下为毫秒。
 
 | 模式 | RTT P99 各轮 | 中位数 |
 | --- | --- | --- |
@@ -48,11 +48,11 @@ tools/t0/fixture.py 与 compare.py 使用节点本地 UDP 回环，WebSocket 携
 
 ## 并发与原型
 
-本机运行 echo.py 后执行 python tools/t0/stress.py。Windows 回环 1、16、64、128、256 并发各 50 轮均无错误，256 路 P99 18.54 ms。该数据描述 Python 探针。正式压测参见 TESTING.md。smoltcp 内存原型已验证异地目标地址、TCP 半关闭、UDP 空报文，仍需动态建流与真实网卡。
+本机运行 echo.py 后执行 python tools/test/stress.py。Windows 回环 1、16、64、128、256 并发各 50 轮均无错误，256 路 P99 18.54 ms。该数据描述 Python 探针。正式压测参见 TESTING.md。smoltcp 内存原型已验证异地目标地址、TCP 半关闭、UDP 空报文，仍需动态建流与真实网卡。
 
 ## Debian 13.7 amd64 原型验收
 
-test 上用 tools/netns.sh 创建两个临时网络命名空间和 veth，节点有独立目标地址。实际 Release 二进制在 8898 完成协议握手。已通过 UDP 0/1/128/1300 字节原地址回显、TCP 半关闭后接收响应、8 个并发 TCP 流、1 MiB 随机字节比对、排除路由、服务端重启后自动恢复并再次收发、退出后 TUN 清理和日志与节点记录检查。协议栈默认写入器会忽略空 UDP 报文，现用 etherparse 直接构造 UDP 回复。WebVPN 的实际新版 Rust 端到端测试另行记录。
+test 上用 tools/test/netns.sh 创建两个临时网络命名空间和 veth，节点有独立目标地址。实际 Release 二进制在 8898 完成协议握手。已通过 UDP 0/1/128/1300 字节原地址回显、TCP 半关闭后接收响应、8 个并发 TCP 流、1 MiB 随机字节比对、排除路由、服务端重启后自动恢复并再次收发、退出后 TUN 清理和日志与节点记录检查。协议栈默认写入器会忽略空 UDP 报文，现用 etherparse 直接构造 UDP 回复。WebVPN 的实际新版 Rust 端到端测试另行记录。
 
 ## Rust WebVPN 认证验收
 

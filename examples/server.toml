@@ -1,2 +1,0 @@
-listen = "0.0.0.0:8898"
-udp_idle_secs = 150

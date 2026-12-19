@@ -7,8 +7,6 @@ __pycache__/
 /.ruff_cache/
 /tools/bench/
 /tools/t0/*
-!/tools/t0/echo.py
-!/tools/t0/stress.py
 *.pyc
 *.jsonl
 *.cookie
@@ -20,5 +18,3 @@ __pycache__/
 /server.toml
 /logs/
 /state/
-
-/gui/target/

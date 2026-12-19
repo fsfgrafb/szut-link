@@ -20,12 +20,12 @@ v0.3.1 的 Debian 节点与 CLI 已通过安装升级和隔离网络回归。Win
 
 ### UDP 往返延迟
 
-确认测试节点在 `192.0.2.111:35001` 提供 UDP 原样回显且测试 /32 走隧道后，执行 `python tools/udp_latency.py`。每次发送 128 字节，目标间隔 20 ms，共 3000 次。最多等待 250 ms，超时计入失败。连续前五次无响应则提前退出。分位数仅统计匹配的回复。游戏基线与并发传输分开记录。
+确认测试节点在 `192.0.2.111:35001` 提供 UDP 原样回显且测试 /32 走隧道后，执行 `python tools/test/udp_latency.py`。每次发送 128 字节，目标间隔 20 ms，共 3000 次。最多等待 250 ms，超时计入失败。连续前五次无响应则提前退出。分位数仅统计匹配的回复。游戏基线与并发传输分开记录。
 
 ## 平台回归
 
 - Debian 隔离环境已验证新增、编辑、删除最后一个节点、实时统计、测延迟、动态加减路由、Ping、定向广播和组播查询的响应来源。
-- Windows 在仓库根目录运行 `cargo build --release --locked -p szut-link`、`cargo build --release --locked --manifest-path gui/Cargo.toml --target-dir target` 和 `./deploy/windows.ps1`。普通用户运行 `python tools/windows_smoke.py --probe-only` 验证回环握手。无其他隧道的管理员测试机安装 `websockets==15.0.1` 后可去掉参数，使用本机回声节点验证 Wintun 的 TCP/UDP 流量及临时 /32 路由的创建、回收。
+- Windows 在仓库根目录运行 `cargo build --release --locked --features gui` 和 `./tools/build/windows.ps1`。普通用户运行 `python tools/test/windows_smoke.py --probe-only` 验证回环握手。无其他隧道的管理员测试机安装 `websockets==15.0.1` 后可去掉参数，使用本机回声节点验证 Wintun 的 TCP/UDP 流量及临时 /32 路由的创建、回收。
 - 真机待验收包括短信和改密交互、实际 Wi-Fi 切换、跨主机游戏发现和实际游戏联机。扫码时分别检查 CLI 和 GUI 直接显示二维码，完成后验证会话并执行 probe。不要在日志中保存二维码、验证码或 Cookie。
 
 ## 快速回归
@@ -36,8 +36,8 @@ v0.3.1 的 Debian 节点与 CLI 已通过安装升级和隔离网络回归。Win
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-tools="$PWD/tools"
-(cd /usr/bin && bash "$tools/netns.sh")
+tools="$PWD/tools/test"
+(cd /usr/bin && bash "$tools/test/netns.sh")
 ```
 
 后两项使用已安装的三个包，也可将 /usr/bin 换为完整压缩包解压后的 usr/local/bin 绝对路径。CI 同时检查服务端独立构建、安装包校验和、短时长测和 WebSocket 回声压力。
@@ -48,12 +48,12 @@ tools="$PWD/tools"
 
 ```sh
 mkdir "$HOME/soak" &&
-cp tools/soak.py /usr/bin/szut-link /usr/bin/szut-link-server "$HOME/soak/" &&
+cp tools/test/soak.py /usr/bin/szut-link /usr/bin/szut-link-server "$HOME/soak/" &&
 cd "$HOME/soak" || exit 1
 nohup python3 soak.py </dev/null >>worker.log 2>&1 &
 ```
 
 - 每秒检查 TCP，UDP 每秒 5 次，HTTP 每 30 秒校验 64 KiB。查看 status.json 和 history.jsonl，异常查 worker.log。
-- 本机运行 `python tools/soak_monitor.py lab soak`。将 lab 换成 SSH 别名，第二个参数是远端家目录下的相对路径。关闭窗口不影响测试。
+- 本机运行 `python tools/test/soak_monitor.py lab soak`。将 lab 换成 SSH 别名，第二个参数是远端家目录下的相对路径。关闭窗口不影响测试。
 - 远端在测试目录用 `touch pause` 暂停，`rm -f -- pause` 继续。进程退出后在原目录重跑 nohup 那行。更换二进制必须另建目录。
 - seconds 为累计有效秒数。只有 event 为 finished、failures 为 0 且 longest 至少 86400 才算连续 24 小时通过。暂停或重启会切断连续段，续跑只保留累计进度。
