@@ -1,3 +1,6 @@
+#[cfg(any(feature = "client", feature = "gui"))]
+pub mod client;
+
 use serde::Deserialize;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -62,7 +65,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const CLIENT_DEFAULT: &str = "[[nodes]]\nname = 'core'\naddress = '10.18.47.77'\n";
+#[cfg(all(windows, any(feature = "gui", feature = "webvpn")))]
+const CLIENT_DEFAULT: &str =
+    "[[nodes]]\nname = '主节点'\naddress = '10.18.47.77'\nvia = 'webvpn'\n";
+#[cfg(not(all(windows, any(feature = "gui", feature = "webvpn"))))]
+const CLIENT_DEFAULT: &str = "[[nodes]]\nname = '主节点'\naddress = '10.18.47.77'\n";
 const SERVER_DEFAULT: &str = "listen = '0.0.0.0:8898'\nudp_idle_secs = 150\n";
 
 fn installed(dir: &Path) -> bool {
@@ -137,14 +144,16 @@ fn preserve_existing_config() {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Options {
     pub theme: String,
     pub tray: bool,
     pub autostart: bool,
     pub remember_connection: bool,
-    pub broadcast: Option<bool>,
-    pub multicast: Option<bool>,
+    #[serde(rename = "broadcast")]
+    _retired_broadcast: serde::de::IgnoredAny,
+    #[serde(rename = "multicast")]
+    _retired_multicast: serde::de::IgnoredAny,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -153,13 +162,13 @@ impl Default for Options {
             tray: true,
             autostart: false,
             remember_connection: true,
-            broadcast: None,
-            multicast: None,
+            _retired_broadcast: serde::de::IgnoredAny,
+            _retired_multicast: serde::de::IgnoredAny,
         }
     }
 }
 #[derive(Debug, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Update {
     pub enabled: bool,
     pub source: String,

@@ -1,5 +1,5 @@
 [Unit]
-Description=szut-link server
+Description=SZUT Link Server
 After=network.target
 
 [Service]

@@ -1,4 +1,28 @@
 use super::*;
+
+// The installer accepts only a receipt from this launch. Wait until Slint
+// is processing events, so an initialization failure still triggers rollback.
+pub(super) fn awaiting_confirmation() -> bool {
+    env::args().any(|arg| arg == "--updated")
+        && env::var("SZUT_CONFIRM")
+            .is_ok_and(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+pub(super) fn confirm_startup() {
+    if !awaiting_confirmation() {
+        return;
+    }
+    let Ok(path) = env::current_exe() else {
+        return;
+    };
+    let id = env::var("SZUT_CONFIRM").unwrap();
+    let receipt = path
+        .with_file_name(".szut-update")
+        .join(format!("started-{id}"));
+    slint::Timer::single_shot(Duration::from_millis(700), move || {
+        let _ = fs::write(receipt, env!("CARGO_PKG_VERSION"));
+    });
+}
 fn command(action: &str, home: &std::path::Path) -> Command {
     let mut c = Command::new(
         PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
@@ -29,28 +53,123 @@ fn command(action: &str, home: &std::path::Path) -> Command {
         .stderr(Stdio::null());
     c
 }
+// The embedded updater returns only an error category or an HTTP status.
+fn failure_message(code: Option<i32>) -> String {
+    match code {
+        Some(10) => "无法连接 GitHub 发布页".into(),
+        Some(11) => "GitHub 最新版本链接或版本号无效".into(),
+        Some(12) => "无法写入更新目录，请检查目录权限和磁盘空间".into(),
+        Some(13) => "下载更新文件失败".into(),
+        Some(14) => "更新包签名、版本或校验值不符，已拒绝安装".into(),
+        Some(15) => "访问 GitHub 超时".into(),
+        Some(16) => "GitHub 安全连接验证失败".into(),
+        Some(403) => "GitHub 拒绝访问或请求达到限额（HTTP 403）".into(),
+        Some(404) => "找不到 GitHub 发布版本或更新文件（HTTP 404）".into(),
+        Some(429) => "GitHub 请求过于频繁（HTTP 429）".into(),
+        Some(status @ 400..=599) => format!("GitHub 请求失败（HTTP {status}）"),
+        Some(status) => format!("Windows PowerShell 检查失败（退出码 {status}）"),
+        None => "无法启动 Windows PowerShell".into(),
+    }
+}
+
+// A successful fetch either finds no newer release or stages a verified package.
+fn check_message(code: Option<i32>, ready: bool) -> String {
+    match (code, ready) {
+        (Some(0), false) => "已是最新版本".into(),
+        (Some(0), true) => "新版本已验证，将在下次启动时安装".into(),
+        (code, _) => format!("自动更新：{}", failure_message(code)),
+    }
+}
+
+// Do not give up the single instance merely because PowerShell spawned.
+// Wait for verified extraction and a successful claim of the ready marker.
+fn handoff(mut installer: Command) -> bool {
+    let Ok(mut child) = installer.stdout(Stdio::piped()).spawn() else {
+        return false;
+    };
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let ready = BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+            .any(|line| line == "PREPARED");
+        let _ = tx.send(ready);
+    });
+    if rx.recv_timeout(Duration::from_secs(15)) == Ok(true) {
+        return true;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
 pub fn start(app: &App) -> bool {
-    if !app.flags[2] || app.prefs.update.source != "github" {
+    if awaiting_confirmation() || !app.flags[2] || app.cfg.settings.update.source != "github" {
         return false;
     }
     let home = app.cfg.path.parent().unwrap().to_owned();
     let stage = home.join(".szut-update");
-    if stage.join("ready").is_file()
-        && !env::args().any(|a| a == "--updated")
-        && command("apply", &home).spawn().is_ok()
-    {
-        return true;
-    }
     let tx = app.tx.clone();
+    if stage.join("ready").is_file() && !env::args().any(|a| a == "--updated") {
+        if handoff(command("apply", &home)) {
+            return true;
+        }
+        let _ = tx.send(Event::Update("更新准备失败，保留当前版本".into()));
+        return false;
+    }
+    let retry = app.state.join("update-check-failed");
     thread::spawn(move || {
         if fs::remove_file(stage.join("warning")).is_ok() {
             let _ = tx.send(Event::Update("更新未安装，保留当前版本".into()));
+            let _ = fs::write(&retry, b"");
+            return;
         }
-        if !command("fetch", &home).status().is_ok_and(|s| s.success()) {
-            let _ = tx.send(Event::Update("警告：本次更新检查未完成".into()));
-        } else if stage.join("ready").exists() {
-            let _ = tx.send(Event::Update("新版本已验证，将在下次启动时安装".into()));
+        // Avoid repeating the same failed network request on every restart.
+        if fs::metadata(&retry)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(3600))
+        {
+            return;
         }
+        let code = command("fetch", &home).status().ok().and_then(|s| s.code());
+        if code == Some(0) {
+            let _ = fs::remove_file(retry);
+        } else {
+            let _ = fs::write(retry, b"");
+        }
+        let _ = tx.send(Event::Update(check_message(
+            code,
+            stage.join("ready").is_file(),
+        )));
     });
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_message;
+
+    #[test]
+    fn successful_check_distinguishes_current_and_staged_versions() {
+        assert_eq!(check_message(Some(0), false), "已是最新版本");
+        assert_eq!(
+            check_message(Some(0), true),
+            "新版本已验证，将在下次启动时安装"
+        );
+    }
+
+    #[test]
+    fn failures_are_reported_even_with_a_stale_marker() {
+        for ready in [false, true] {
+            assert_eq!(
+                check_message(None, ready),
+                "自动更新：无法启动 Windows PowerShell"
+            );
+            assert_eq!(check_message(Some(15), ready), "自动更新：访问 GitHub 超时");
+            assert!(check_message(Some(14), ready).contains("已拒绝安装"));
+        }
+    }
 }

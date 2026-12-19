@@ -24,7 +24,9 @@ async fn main() -> anyhow::Result<()> {
             #[cfg(feature = "webvpn")]
             "--login" => identity = Some(args.next().context("expected email or mobile")?),
             #[cfg(feature = "webvpn")]
-            "session-ui" | "login-ui" | "wechat-ui" | "login" | "logout" => action = arg,
+            "session-ui" | "login-ui" | "login-code-ui" | "wechat-ui" | "login" | "logout" => {
+                action = arg
+            }
             #[cfg(feature = "webvpn")]
             "--wechat" => action = "wechat".to_owned(),
             "--exit-on-eof" => supervised = true,
@@ -49,11 +51,14 @@ WebVPN feature: [login [--wechat]|logout] [--login EMAIL_OR_MOBILE]"
     #[cfg(feature = "webvpn")]
     match action.as_str() {
         "session-ui" => return auth::refresh_cached(&dir).await,
-        "login-ui" => return auth::desktop(&dir).await,
+        "login-ui" => return auth::desktop(&dir, szut_link::webvpn::CodeSource::Request).await,
+        "login-code-ui" => {
+            return auth::desktop(&dir, szut_link::webvpn::CodeSource::Existing).await;
+        }
         "wechat-ui" | "wechat" => return auth::scan(&dir, action == "wechat-ui").await,
         "logout" => return auth::logout(&dir),
         "login" => {
-            auth::Auth::open(&dir, identity, true).await?;
+            auth::Auth::open(&dir, identity, auth::Mode::Login, None).await?;
             println!("WebVPN session verified");
             return Ok(());
         }
@@ -86,9 +91,68 @@ WebVPN feature: [login [--wechat]|logout] [--login EMAIL_OR_MOBILE]"
         }
         return Ok(());
     }
+    // Only the standalone CLI accepts a Cookie header. In supervised mode
+    // stdin is an EOF signal, never a data or authentication channel.
+    #[cfg(feature = "webvpn")]
+    let header = if !supervised && node.via == client::Access::Webvpn && identity.is_none() {
+        auth::read_header()?
+    } else {
+        None
+    };
+    #[cfg(feature = "webvpn")]
+    anyhow::ensure!(
+        !supervised || identity.is_none(),
+        "--login requires a standalone terminal"
+    );
+    if action == "probe" {
+        let measure = async {
+            #[cfg(feature = "webvpn")]
+            let cookie = if node.via == client::Access::Webvpn {
+                auth::Auth::open(&dir, identity, auth::Mode::Auto, header)
+                    .await?
+                    .cookie()?
+            } else {
+                anyhow::ensure!(identity.is_none(), "--login requires via = 'webvpn'");
+                String::new()
+            };
+            #[cfg(not(feature = "webvpn"))]
+            let cookie = String::new();
+            client::probe(node, &cookie).await
+        };
+        let rtt = tokio::time::timeout(Duration::from_secs(cfg.probe_timeout_secs), measure)
+            .await
+            .context("node probe timeout")??;
+        println!(
+            "{} protocol handshake OK  RTT {:.2} ms",
+            node.name,
+            rtt.as_secs_f64() * 1000.0
+        );
+        return Ok(());
+    }
+    // The GUI owns the write end. Even an unexpected GUI exit closes the pipe.
+    let supervisor = async {
+        if !supervised {
+            std::future::pending::<()>().await;
+        }
+        let (done, wait) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            let _ = done.send(());
+        });
+        let _ = wait.await;
+    };
+    tokio::pin!(supervisor);
     #[cfg(feature = "webvpn")]
     let mut auth = if node.via == client::Access::Webvpn {
-        Some(auth::Auth::open(&dir, identity, false).await?)
+        let mode = if supervised {
+            auth::Mode::Supervised
+        } else {
+            auth::Mode::Auto
+        };
+        tokio::select! {
+            _ = &mut supervisor => return Ok(()),
+            result = auth::Auth::open(&dir, identity, mode, header) => Some(result?),
+        }
     } else {
         anyhow::ensure!(identity.is_none(), "--login requires via = 'webvpn'");
         None
@@ -106,34 +170,12 @@ WebVPN feature: [login [--wechat]|logout] [--login EMAIL_OR_MOBILE]"
     #[cfg(not(feature = "webvpn"))]
     let auth = ();
     let cookie = current(&auth)?;
-    if action == "probe" {
-        let rtt = client::probe(node, &cookie).await?;
-        println!(
-            "{} protocol handshake OK · RTT {:.2} ms",
-            node.name,
-            rtt.as_secs_f64() * 1000.0
-        );
-        return Ok(());
-    }
     logging::init("szut-link");
     let mut cfg_run = client::Monitor::new(supervised);
     #[cfg(unix)]
     let mut term = signal(SignalKind::terminate())?;
     #[cfg(windows)]
     let mut term = tokio::signal::windows::ctrl_break()?;
-    // The GUI owns the write end. Even an unexpected GUI exit closes the pipe.
-    let supervisor = async {
-        if !supervised {
-            std::future::pending::<()>().await;
-        }
-        let (done, wait) = tokio::sync::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
-            let _ = done.send(());
-        });
-        let _ = wait.await;
-    };
-    tokio::pin!(supervisor);
     let (updates, latest) = tokio::sync::watch::channel(cookie);
     let (retry, reconnect) = tokio::sync::mpsc::channel(1);
     let maintain = async {
@@ -152,44 +194,81 @@ WebVPN feature: [login [--wechat]|logout] [--login EMAIL_OR_MOBILE]"
         std::future::pending::<anyhow::Result<()>>().await
     };
     tokio::pin!(maintain);
-    let mut backoff = 1;
+    let mut failures = 0u32;
     loop {
         logging::log(&format!("Connecting to {}", node.name));
-        let started = std::time::Instant::now();
+
         let (shutdown, stop) = tokio::sync::oneshot::channel();
         let cookie = latest.borrow().clone();
-        let run = client::run(&cfg, node, &cookie, stop, &mut cfg_run);
-        tokio::pin!(run);
-        let interrupted = tokio::select! {
-            _=tokio::signal::ctrl_c()=>true,
-            _=term.recv()=>true,
-            _=&mut supervisor=>true,
-            result=&mut maintain=>{result?;break;}
-            result=&mut run=>{
-                if let Err(e)=result{logging::log(&format!("Disconnected: {e:#}"));}
-                false
-            }
+        let run = async {
+            let result = client::run(&cfg, node, &cookie, stop, &mut cfg_run).await;
+            (result, cfg_run.uptime())
         };
-        if interrupted {
+        tokio::pin!(run);
+        let outcome = tokio::select! {
+            _=tokio::signal::ctrl_c()=>None,
+            _=term.recv()=>None,
+            _=&mut supervisor=>None,
+            result=&mut maintain=>{result?;break;}
+            result=&mut run=>Some(result),
+        };
+        let Some((result, uptime)) = outcome else {
             let _ = shutdown.send(());
             let _ = tokio::time::timeout(Duration::from_secs(3), run).await;
             break;
+        };
+        if uptime >= Duration::from_secs(30) {
+            failures = 0;
         }
-        let _ = retry.try_send(());
-        if started.elapsed().as_secs() >= 30 {
-            backoff = 1;
+        failures = failures.saturating_add(1);
+        use std::hash::{BuildHasher, RandomState};
+        let delay = retry_delay(failures, RandomState::new().hash_one(failures));
+        let reason = result
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_else(|| "tunnel closed".into());
+        logging::log(&format!("Disconnected: {reason}"));
+        logging::log(&format!(
+            "Retry #{} in {:.1}s",
+            failures,
+            delay.as_secs_f64()
+        ));
+        if !reason.contains("Wintun") && !reason.contains("wintun.dll") {
+            let _ = retry.try_send(());
         }
         tokio::select! {
             _=tokio::signal::ctrl_c()=>break,
             _=term.recv()=>break,
             _=&mut supervisor=>break,
             result=&mut maintain=>{result?;break;}
-            _=tokio::time::sleep(Duration::from_secs(backoff))=>{}
+            _=tokio::time::sleep(delay)=>{}
         }
-        backoff = (backoff * 2).min(30);
     }
-    fs::create_dir_all(&dir)?;
-    fs::write(state, &node.name)?;
+    // The GUI may have selected a different node while this child stopped.
+    if !supervised {
+        fs::create_dir_all(&dir)?;
+        fs::write(state, &node.name)?;
+    }
     logging::log("Disconnected");
     Ok(())
+}
+
+// Keep adjacent retry windows disjoint until the five-minute cap.
+// Sample uniformly within ±5%, including jitter at the ceiling.
+fn retry_delay(failures: u32, sample: u64) -> std::time::Duration {
+    let base = (1000u64 << failures.saturating_sub(1).min(9)).min(300_000);
+    let low = base - base / 20;
+    let high = (base + base / 20).min(300_000);
+    std::time::Duration::from_millis(low + sample % (high - low + 1))
+}
+
+#[test]
+fn retry_grows_and_stays_bounded() {
+    for attempt in 1..10 {
+        assert!(retry_delay(attempt, 100 << (attempt - 1)) < retry_delay(attempt + 1, 0));
+    }
+    assert_eq!(retry_delay(1, 0).as_millis(), 950);
+    assert_eq!(retry_delay(1, 100).as_millis(), 1050);
+    assert_eq!(retry_delay(u32::MAX, 0).as_secs(), 285);
+    assert_eq!(retry_delay(u32::MAX, 15000).as_secs(), 300);
 }

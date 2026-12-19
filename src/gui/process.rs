@@ -27,42 +27,38 @@ pub(super) struct Task {
 }
 impl Task {
     pub fn start(mut cmd: Command, mode: Mode) -> Result<Self> {
+        // Tunnel control events and STATS share one ordered pipe. Reading
+        // two streams here would allow stale statistics after a disconnect.
+        let output = if mode == Mode::Tunnel {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        };
         let mut child = cmd
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(output)
             .stderr(Stdio::piped())
             .spawn()?;
         let input = child.stdin.take();
-        let stdout = child.stdout.take().unwrap();
+        let stdout = child.stdout.take();
         let stderr = child.stderr.take().unwrap();
         let (tx, rx) = mpsc::channel();
         let (cancel, stop) = mpsc::channel();
         thread::spawn(move || {
             let ok = thread::scope(|scope| {
-                scope.spawn(|| {
-                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                        let _ = tx.send(Msg::Line(line));
-                    }
-                });
+                if let Some(stdout) = stdout {
+                    scope.spawn(|| {
+                        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                            let _ = tx.send(Msg::Line(line));
+                        }
+                    });
+                }
                 scope.spawn(|| {
                     for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                         let _ = tx.send(Msg::Line(line));
                     }
                 });
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(s)) => break s.success(),
-                        Err(_) => break false,
-                        _ => {}
-                    }
-                    if stop.recv_timeout(Duration::from_millis(120))
-                        != Err(mpsc::RecvTimeoutError::Timeout)
-                    {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break false;
-                    }
-                }
+                wait(&mut child, stop).is_ok_and(|status| status.success())
             });
             let _ = tx.send(Msg::Done(ok));
         });
@@ -79,4 +75,24 @@ impl Task {
         pipe.flush()?;
         Ok(())
     }
+}
+
+// Dropping the sender cancels the process too. Return only after child
+// termination so callers can safely replace a login or delete its ticket.
+pub(super) fn wait(
+    child: &mut std::process::Child,
+    stop: mpsc::Receiver<()>,
+) -> std::io::Result<std::process::ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Err(_) => break,
+            Ok(None) => {}
+        }
+        if stop.recv_timeout(Duration::from_millis(100)) != Err(mpsc::RecvTimeoutError::Timeout) {
+            break;
+        }
+    }
+    let _ = child.kill();
+    child.wait()
 }

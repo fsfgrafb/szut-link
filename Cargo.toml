@@ -1,6 +1,6 @@
 [package]
 name="szut-link"
-version="0.5.0"
+version="0.6.0"
 autobins=false
 build="tools/build/gui.rs"
 edition="2024"
@@ -10,11 +10,12 @@ bench-netns=[]
 default=["client","server","webvpn"]
 server=["network"]
 network=["dep:tokio", "dep:tokio-tungstenite", "dep:futures-util", "dep:chrono", "dep:socket2"]
-gui=["dep:chrono","dep:slint","dep:raw-window-handle","windows-sys/Win32_UI_Shell","windows-sys/Win32_System_Threading","windows-sys/Win32_System_Registry","windows-sys/Win32_Security","dep:toml_edit","dep:windows-sys","windows-sys/Win32_Foundation","windows-sys/Win32_Graphics_Gdi","windows-sys/Win32_System_LibraryLoader","windows-sys/Win32_UI_WindowsAndMessaging","windows-sys/Win32_UI_HiDpi","windows-sys/Win32_UI_Controls","windows-sys/Win32_UI_Input_KeyboardAndMouse"]
+gui=["dep:ipnet","dep:tiny-skia","dep:resvg","dep:chrono","dep:slint","dep:raw-window-handle","windows-sys/Win32_UI_Shell","windows-sys/Win32_System_Threading","windows-sys/Win32_System_Com","windows-sys/Win32_System_Registry","windows-sys/Win32_Security","windows-sys/Win32_Security_Cryptography","dep:toml_edit","dep:windows-sys","windows-sys/Win32_Foundation","windows-sys/Win32_Graphics_Gdi","windows-sys/Win32_System_LibraryLoader","windows-sys/Win32_UI_WindowsAndMessaging","windows-sys/Win32_UI_HiDpi","windows-sys/Win32_UI_Controls","windows-sys/Win32_UI_Input_KeyboardAndMouse"]
 webvpn=["client","dep:image","dep:quircs","dep:getrandom","dep:rpassword","dep:reqwest","dep:num-bigint","dep:regex","dep:rustls","dep:aes","tokio-tungstenite/rustls-tls-webpki-roots"]
 client=["network","dep:wintun","dep:windows-sys","dep:etherparse","dep:netstack-smoltcp","dep:libc","dep:ipnet"]
 
 [dependencies]
+tiny-skia={version="0.12",default-features=false,features=["std","simd"],optional=true}
 slint={version="1.16",default-features=false,features=["std","compat-1-2","raw-window-handle-06","backend-winit","renderer-software"],optional=true}
 raw-window-handle={version="0.6",optional=true}
 image={version="0.25",default-features=false,features=["png","jpeg"],optional=true}
@@ -67,3 +68,6 @@ required-features=["client"]
 
 [dev-dependencies]
 smoltcp={version="0.12",default-features=false,features=["std","medium-ip","proto-ipv4","socket-tcp","socket-udp"]}
+
+[build-dependencies]
+resvg={version="0.49",default-features=false,optional=true}

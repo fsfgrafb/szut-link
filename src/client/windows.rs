@@ -1,12 +1,16 @@
 //! Windows IPv4 adapter. The DLL must reside beside the executable.
 use super::*;
 use std::{io, sync::Arc};
-use windows_sys::Win32::{NetworkManagement::IpHelper::*, Networking::WinSock::*};
+use windows_sys::Win32::{
+    Foundation::ERROR_BUFFER_OVERFLOW,
+    NetworkManagement::{IpHelper::*, Ndis::IF_MAX_STRING_SIZE},
+    Networking::WinSock::*,
+};
 
 pub(super) struct Tun {
     session: Arc<wintun::Session>,
-    packets: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
     index: u32,
+    initial_routes: usize,
 }
 
 impl Drop for Tun {
@@ -31,9 +35,30 @@ fn addr(ip: Ipv4Addr) -> SOCKADDR_INET {
     SOCKADDR_INET { Ipv4: a }
 }
 
-fn sync(config: &Config, peer: Ipv4Addr, index: u32) -> Result<()> {
-    use std::fmt::Write;
-    let mut table = String::new();
+pub(super) fn via_tun(ip: Ipv4Addr) -> Result<bool> {
+    let mut index = 0;
+    let mut luid = Default::default();
+    let mut alias = [0u16; IF_MAX_STRING_SIZE as usize + 1];
+    // SAFETY: address is in network byte order; all outputs point to live
+    // locals and the alias buffer length is given in UTF-16 code units.
+    unsafe {
+        check(GetBestInterface(
+            u32::from_ne_bytes(ip.octets()),
+            &mut index,
+        ))?;
+        check(ConvertInterfaceIndexToLuid(index, &mut luid))?;
+        check(ConvertInterfaceLuidToAlias(
+            &luid,
+            alias.as_mut_ptr(),
+            alias.len(),
+        ))?;
+    }
+    let len = alias.iter().position(|&c| c == 0).unwrap_or(alias.len());
+    Ok(String::from_utf16_lossy(&alias[..len]).eq_ignore_ascii_case("szut0"))
+}
+
+fn sync(config: &Config, peer: IpAddr, index: u32) -> Result<usize> {
+    let mut table = Vec::new();
     let mut ours = HashMap::new();
     // SAFETY: GetIpForwardTable2 supplies NumEntries IPv4 rows, copied before FreeMibTable.
     unsafe {
@@ -53,20 +78,15 @@ fn sync(config: &Config, peer: Ipv4Addr, index: u32) -> Result<()> {
                     ours.insert(net, *row);
                 }
             } else if !ip.is_multicast() && !ip.is_broadcast() {
-                let _ = writeln!(table, "{net}");
+                table.push(net);
             }
         }
         FreeMibTable(ptr.cast());
     }
-    let wanted = desired(config, peer, &table);
-    for (n, row) in &ours {
-        if !wanted.contains(n) {
-            // SAFETY: row is a copy from this adapter's route table.
-            check(unsafe { DeleteIpForwardEntry2(row) })?;
-        }
-    }
-    for n in wanted {
-        if ours.contains_key(&n) {
+    let wanted = route_plan(config, peer, table);
+    // Install replacement prefixes before removing their previous coverage.
+    for n in &wanted {
+        if ours.contains_key(n) {
             continue;
         }
         let mut row = MIB_IPFORWARD_ROW2::default();
@@ -80,10 +100,19 @@ fn sync(config: &Config, peer: Ipv4Addr, index: u32) -> Result<()> {
         row.Protocol = MIB_IPPROTO_NETMGMT;
         check(unsafe { CreateIpForwardEntry2(&row) })?;
     }
-    Ok(())
+    for (n, row) in &ours {
+        if wanted.binary_search(n).is_err() {
+            // SAFETY: row is a copy from this adapter's route table.
+            check(unsafe { DeleteIpForwardEntry2(row) })?;
+        }
+    }
+    Ok(wanted.len())
 }
 
-pub(super) async fn create_tun(config: &Config, peer: Ipv4Addr) -> Result<Tun> {
+pub(super) async fn create_tun(
+    config: &Config,
+    peer: IpAddr,
+) -> Result<(Tun, mpsc::Receiver<Vec<u8>>)> {
     let dll = std::env::current_exe()?.with_file_name("wintun.dll");
     // SAFETY: use only the administrator-installed Wintun DLL, never search the PATH.
     let library = unsafe { wintun::load_from_path(dll) }
@@ -92,7 +121,7 @@ pub(super) async fn create_tun(config: &Config, peer: Ipv4Addr) -> Result<Tun> {
         .context("create Wintun adapter (administrator required)")?;
     let index = adapter.get_adapter_index()?;
     let session = Arc::new(adapter.start_session(0x400000)?);
-    adapter.set_mtu(1400)?;
+    adapter.set_mtu(udp_frag::MTU)?;
     // A route may be visible before Windows has a usable source address.
     let mut row = MIB_UNICASTIPADDRESS_ROW::default();
     // SAFETY: all IP Helper calls use a local row and the live adapter index.
@@ -112,7 +141,7 @@ pub(super) async fn create_tun(config: &Config, peer: Ipv4Addr) -> Result<Tun> {
     })
     .await
     .context("waiting for Wintun source address")??;
-    sync(config, peer, index)?;
+    let initial_routes = sync(config, peer, index)?;
     let (tx, rx) = mpsc::channel(256);
     let reader = session.clone();
     std::thread::Builder::new()
@@ -124,33 +153,81 @@ pub(super) async fn create_tun(config: &Config, peer: Ipv4Addr) -> Result<Tun> {
                 }
             }
         })?;
-    Ok(Tun {
-        session,
-        index,
-        packets: tokio::sync::Mutex::new(rx),
-    })
+    Ok((
+        Tun {
+            session,
+            index,
+            initial_routes,
+        },
+        rx,
+    ))
 }
 
-pub(super) async fn read_packet(t: &Tun, b: &mut [u8]) -> Result<usize> {
-    let pkt = t
-        .packets
-        .lock()
-        .await
-        .recv()
-        .await
-        .context("adapter stopped")?;
-    b[..pkt.len()].copy_from_slice(&pkt);
-    Ok(pkt.len())
+// A full Wintun ring is transient. Let the runtime run other work once,
+// then drop only this packet if the OS still hasn't drained the ring.
+async fn allocate<T>(mut reserve: impl FnMut() -> wintun::Result<T>) -> Result<Option<T>> {
+    for attempt in 0..2 {
+        match reserve() {
+            Ok(packet) => return Ok(Some(packet)),
+            Err(wintun::Error::Io(e)) if e.raw_os_error() == Some(ERROR_BUFFER_OVERFLOW as i32) => {
+                if attempt == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(None)
 }
-pub(super) async fn write_packet(t: &Tun, b: &[u8]) -> Result<()> {
-    let mut p = t.session.allocate_send_packet(b.len().try_into()?)?;
+
+pub(super) async fn write_packet(t: &Tun, b: &[u8]) -> Result<usize> {
+    let size = b.len().try_into()?;
+    let Some(mut p) = allocate(|| t.session.allocate_send_packet(size)).await? else {
+        return Ok(0);
+    };
     p.bytes_mut().copy_from_slice(b);
     t.session.send_packet(p);
-    Ok(())
+    Ok(b.len())
 }
-pub(super) async fn watch_routes(config: &Config, peer: Ipv4Addr, tun: &Tun) -> Result<()> {
+
+pub(super) async fn watch_routes(config: &Config, peer: IpAddr, tun: &Tun) -> Result<()> {
+    let mut previous = None;
+    report_routes(&mut previous, tun.initial_routes);
     loop {
         tokio::time::sleep(Duration::from_secs(3)).await;
-        sync(config, peer, tun.index)?;
+        report_routes(&mut previous, sync(config, peer, tun.index)?);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn full_ring_can_recover_or_drop_one_packet_only() -> Result<()> {
+        let full = || io::Error::from_raw_os_error(ERROR_BUFFER_OVERFLOW as i32).into();
+        let mut tries = 0;
+        let result = allocate(|| {
+            tries += 1;
+            if tries == 1 { Err(full()) } else { Ok(42) }
+        })
+        .await?;
+        assert_eq!(result, Some(42));
+        let mut tries = 0;
+        assert!(
+            allocate::<()>(|| {
+                tries += 1;
+                Err(full())
+            })
+            .await?
+            .is_none()
+        );
+        assert_eq!(tries, 2);
+        assert!(
+            allocate::<()>(|| Err(wintun::Error::ShuttingDown))
+                .await
+                .is_err()
+        );
+        Ok(())
     }
 }

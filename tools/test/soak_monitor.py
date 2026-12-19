@@ -14,7 +14,7 @@ if not re.fullmatch(r"[\w][\w.-]*", host) or not re.fullmatch(
 ):
     raise ValueError("Use a simple SSH alias and relative directory")
 root = tk.Tk()
-root.title(f"szut-link  ·  {host}/{folder}  ·  24 h")
+root.title(f"szut-link   {host}/{folder}   24 h")
 frame = ttk.Frame(root, padding=20)
 frame.pack(expand=True, fill="both")
 head = ttk.Label(frame, text="正在读取远端进度", font=("Microsoft YaHei UI", 14))

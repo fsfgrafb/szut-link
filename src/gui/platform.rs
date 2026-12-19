@@ -2,7 +2,7 @@ use super::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     ptr::null_mut,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -11,20 +11,72 @@ use windows_sys::Win32::{
 };
 const TRAY: u32 = WM_APP + 141;
 pub static ACTION: AtomicU32 = AtomicU32::new(0);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static TRAY_LOST: AtomicBool = AtomicBool::new(false);
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
-pub fn first() -> bool {
+
+pub fn startup_error(error: &anyhow::Error) {
+    let text = wide(&format!(
+        "无法启动，请检查 client.toml 和状态目录。\n\n{error:#}"
+    ));
     unsafe {
-        let mutex = CreateMutexW(null_mut(), 0, wide("Local\\szut-link-desktop-v1").as_ptr());
-        if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            let hwnd = FindWindowW(null_mut(), wide("szut-link").as_ptr());
-            if !hwnd.is_null() {
-                PostMessageW(hwnd, TRAY, 0, WM_LBUTTONUP as isize);
+        MessageBoxW(
+            null_mut(),
+            text.as_ptr(),
+            windows_sys::w!("SZUT Link"),
+            MB_ICONERROR | MB_OK,
+        );
+    }
+}
+// A member of Administrators may still be running with a filtered UAC token.
+// Test the effective token, without requesting elevation or changing privileges.
+pub fn can_manage_adapter() -> bool {
+    use windows_sys::Win32::Security::{
+        CheckTokenMembership, CreateWellKnownSid, SECURITY_MAX_SID_SIZE,
+        WinBuiltinAdministratorsSid,
+    };
+    let mut storage = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)];
+    let mut size = SECURITY_MAX_SID_SIZE;
+    let sid = storage.as_mut_ptr().cast();
+    let mut member = 0;
+    // SAFETY: storage is aligned and sized for any SID. A null token selects
+    // the caller's effective access token. Neither function retains the buffers.
+    unsafe {
+        CreateWellKnownSid(WinBuiltinAdministratorsSid, null_mut(), sid, &mut size) != 0
+            && CheckTokenMembership(null_mut(), sid, &mut member) != 0
+            && member != 0
+    }
+}
+
+pub fn first(handoff: bool) -> bool {
+    let name = wide("Local\\szut-link-desktop-v1");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        // A successful runas can start the new process just before the previous
+        // UI exits. Never keep its mutex alive while waiting for it to close.
+        unsafe {
+            let mutex = CreateMutexW(null_mut(), 0, name.as_ptr());
+            let error = GetLastError();
+            if !mutex.is_null() && error != ERROR_ALREADY_EXISTS {
+                // Keep the first handle open for the lifetime of this process.
+                return true;
             }
-            return false;
+            if !mutex.is_null() {
+                CloseHandle(mutex);
+            } else if error != ERROR_ACCESS_DENIED {
+                return true;
+            }
+            if !handoff || Instant::now() >= deadline {
+                let hwnd = FindWindowW(null_mut(), wide("SZUT Link").as_ptr());
+                if !hwnd.is_null() {
+                    PostMessageW(hwnd, TRAY, 0, WM_LBUTTONUP as isize);
+                }
+                return false;
+            }
         }
-        true
+        thread::sleep(Duration::from_millis(50));
     }
 }
 pub fn dark() -> bool {
@@ -43,25 +95,59 @@ pub fn dark() -> bool {
         value == 0
     }
 }
-pub fn autostart(enable: bool) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = Command::new("reg.exe");
-    cmd.creation_flags(0x08000000).args([
-        if enable { "add" } else { "delete" },
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-        "/v",
-        "szut-link",
-        "/f",
-    ]);
-    if enable {
-        cmd.args([
-            "/t",
-            "REG_SZ",
-            "/d",
-            &format!("\"{}\" --autostart", env::current_exe()?.display()),
-        ]);
+const RUN_KEY: windows_sys::core::PCWSTR =
+    windows_sys::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_NAME: windows_sys::core::PCWSTR = windows_sys::w!("szut-link");
+
+fn startup_command() -> Result<Vec<u16>> {
+    Ok(wide(&format!(
+        "\"{}\" --autostart",
+        env::current_exe()?.display()
+    )))
+}
+
+pub fn autostart_enabled() -> Result<bool> {
+    let expected = startup_command()?;
+    let mut actual = vec![0u16; expected.len()];
+    let mut bytes = size_of_val(actual.as_slice()) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            RUN_NAME,
+            RRF_RT_REG_SZ,
+            null_mut(),
+            actual.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    match status {
+        ERROR_SUCCESS => Ok(actual == expected),
+        ERROR_FILE_NOT_FOUND | ERROR_MORE_DATA => Ok(false),
+        _ => anyhow::bail!("无法读取开机自启设置 ({status})"),
     }
-    ensure!(cmd.output()?.status.success(), "无法更改开机自启");
+}
+
+pub fn autostart(enable: bool) -> Result<()> {
+    let status = if enable {
+        let command = startup_command()?;
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN_KEY,
+                RUN_NAME,
+                REG_SZ,
+                command.as_ptr().cast(),
+                size_of_val(command.as_slice()) as u32,
+            )
+        }
+    } else {
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME) }
+    };
+    ensure!(
+        status == ERROR_SUCCESS || (!enable && status == ERROR_FILE_NOT_FOUND),
+        "无法更改开机自启 ({status})"
+    );
     Ok(())
 }
 unsafe extern "system" fn hook(
@@ -73,6 +159,16 @@ unsafe extern "system" fn hook(
     _: usize,
 ) -> isize {
     unsafe {
+        if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Acquire) {
+            TRAY_LOST.store(true, Ordering::Release);
+        }
+        if w == 0
+            && l != 0
+            && matches!(msg, WM_MEASUREITEM | WM_DRAWITEM)
+            && tray_menu::handle(msg, l)
+        {
+            return 1;
+        }
         if msg == TRAY {
             let act = match l as u32 {
                 WM_LBUTTONUP => {
@@ -96,6 +192,36 @@ unsafe extern "system" fn hook(
         DefSubclassProc(h, msg, w, l)
     }
 }
+// NOTIFYICONDATAW reserves 128 UTF-16 words, including the terminator.
+// A long node name must not push the live rates out of the tooltip.
+fn tray_tip(node: &str, status: &str, download: &str, upload: &str) -> String {
+    let mut tip = format!("SZUT Link  {status}");
+    let rates = format!("\n{download}\n{upload}");
+    if !node.is_empty() {
+        tip.push('\n');
+        let mut left =
+            127usize.saturating_sub(tip.encode_utf16().count() + rates.encode_utf16().count());
+        for ch in node.chars() {
+            if ch.len_utf16() > left {
+                break;
+            }
+            left -= ch.len_utf16();
+            tip.push(ch);
+        }
+    }
+    tip.push_str(&rates);
+    tip
+}
+
+#[test]
+fn tooltip_keeps_both_rates_on_their_own_lines() {
+    let tip = tray_tip("主节点", "已连接", "↓ 0.5 KiB/s", "↑ 1.2 KiB/s");
+    assert_eq!(tip, "SZUT Link  已连接\n主节点\n↓ 0.5 KiB/s\n↑ 1.2 KiB/s");
+    let long = tray_tip(&"🚀".repeat(120), "已连接", "↓ 15 MiB/s", "↑ 3 KiB/s");
+    assert!(long.encode_utf16().count() <= 127);
+    assert!(long.ends_with("\n↓ 15 MiB/s\n↑ 3 KiB/s"));
+}
+
 pub struct Tray {
     data: NOTIFYICONDATAW,
     last: String,
@@ -105,7 +231,7 @@ impl Tray {
         let handle = w.window().window_handle();
         let hwnd = match handle.window_handle().map(|h| h.as_raw()) {
             Ok(RawWindowHandle::Win32(raw)) => raw.hwnd.get() as HWND,
-            _ => unsafe { FindWindowW(null_mut(), wide("szut-link").as_ptr()) },
+            _ => unsafe { FindWindowW(null_mut(), wide("SZUT Link").as_ptr()) },
         };
         let mut pid = 0;
         unsafe {
@@ -121,6 +247,12 @@ impl Tray {
             ..Default::default()
         };
         unsafe {
+            let created = RegisterWindowMessageW(windows_sys::w!("TaskbarCreated"));
+            if created != 0 {
+                TASKBAR_CREATED.store(created, Ordering::Release);
+                // Explorer normally runs at a lower integrity level than our UI.
+                ChangeWindowMessageFilterEx(hwnd, created, MSGFLT_ALLOW, null_mut());
+            }
             let style = GetWindowLongW(data.hWnd, GWL_STYLE);
             SetWindowLongW(
                 data.hWnd,
@@ -138,22 +270,31 @@ impl Tray {
             last: String::new(),
         })
     }
+    pub fn popup(&self, w: &Desktop, enabled: bool, peers: &[Peer], current: usize) {
+        let id = tray_menu::popup(self.data.hWnd, w, enabled, peers, current);
+        if id != 0 {
+            ACTION.store(id, Ordering::Release);
+        }
+    }
     pub fn update(&mut self, enabled: bool, w: &Desktop) -> bool {
+        if TRAY_LOST.swap(false, Ordering::AcqRel) {
+            self.last.clear();
+        }
         if !enabled {
             self.remove();
             return false;
         }
-        let tip = format!(
-            "szut-link · {} · {}\n{}",
-            w.get_current().label,
-            w.get_status(),
-            w.get_rates()
+        let tip = tray_tip(
+            &w.get_current().label,
+            &w.get_status(),
+            &w.get_download_rate(),
+            &w.get_upload_rate(),
         );
         if tip == self.last {
             return true;
         }
         let color: u32 = if w.get_login() {
-            0xff3384ff
+            0xff9bc6f5
         } else if w.get_connected() {
             0xff10b989
         } else if w.get_status() == "连接失败" || w.get_status() == "等待网络" {
@@ -163,28 +304,19 @@ impl Tray {
         } else {
             0xff8894a6
         };
-        let mut pixels = [0u32; 256];
-        for (i, p) in pixels.iter_mut().enumerate() {
-            let x = (i % 16) as i32 * 2 - 15;
-            let y = (i / 16) as i32 * 2 - 15;
-            if x * x + y * y <= 210 {
-                *p = if x.abs() < 3 && y.abs() < 9
-                    || x * x + y * y > 78 && x * x + y * y < 126 && y > -6
-                {
-                    0xffffffff
-                } else {
-                    color
-                };
-            }
-        }
+        let alpha = include_bytes!(concat!(env!("OUT_DIR"), "/tray.alpha"));
+        let pixels = alpha.map(|a| {
+            let mix = |n: u32| (((color >> n) & 255) * u32::from(a) + 127) / 255;
+            (u32::from(a) << 24) | (mix(16) << 16) | (mix(8) << 8) | mix(0)
+        });
         unsafe {
             self.data.hIcon = CreateIcon(
                 null_mut(),
-                16,
-                16,
+                32,
+                32,
                 1,
                 32,
-                [0u8; 32].as_ptr(),
+                [0u8; 128].as_ptr(),
                 pixels.as_ptr().cast(),
             );
             self.data.szTip.fill(0);
@@ -218,7 +350,7 @@ pub fn show(w: &Desktop) {
     let _ = w.show();
     w.window().set_minimized(false);
     unsafe {
-        let h = FindWindowW(null_mut(), wide("szut-link").as_ptr());
+        let h = FindWindowW(null_mut(), wide("SZUT Link").as_ptr());
         if !h.is_null() {
             ShowWindow(h, SW_RESTORE);
             SetForegroundWindow(h);
@@ -228,58 +360,11 @@ pub fn show(w: &Desktop) {
 
 pub fn hide() {
     unsafe {
-        let h = FindWindowW(null_mut(), wide("szut-link").as_ptr());
+        let h = FindWindowW(null_mut(), wide("SZUT Link").as_ptr());
         if !h.is_null() {
             ShowWindow(h, SW_HIDE);
         }
     }
 }
 
-pub fn drag() {
-    unsafe {
-        let h = FindWindowW(null_mut(), wide("szut-link").as_ptr());
-        if !h.is_null() {
-            windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-            PostMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
-        }
-    }
-}
-pub fn popup(menu: &QuickMenu) -> Result<()> {
-    unsafe {
-        let mut pt = POINT::default();
-        GetCursorPos(&mut pt);
-        menu.show()?;
-        // The winit backend creates the native window after show returns.
-        slint::Timer::single_shot(Duration::from_millis(35), move || {
-            let h = FindWindowW(null_mut(), wide("szut-link · 快捷菜单").as_ptr());
-            if !h.is_null() {
-                let mut r = RECT::default();
-                GetWindowRect(h, &mut r);
-                let x = (pt.x - (r.right - r.left)).max(GetSystemMetrics(SM_XVIRTUALSCREEN));
-                let y = (pt.y - (r.bottom - r.top)).max(GetSystemMetrics(SM_YVIRTUALSCREEN));
-                SetWindowPos(h, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
-                SetForegroundWindow(h);
-            }
-        });
-    }
-    Ok(())
-}
-pub fn menu_dismissed() -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON,
-    };
-    unsafe {
-        let h = FindWindowW(null_mut(), wide("szut-link · 快捷菜单").as_ptr());
-        if h.is_null() {
-            return false;
-        }
-        let mut rect = RECT::default();
-        let mut pt = POINT::default();
-        GetWindowRect(h, &mut rect);
-        GetCursorPos(&mut pt);
-        let outside =
-            pt.x < rect.left || pt.x >= rect.right || pt.y < rect.top || pt.y >= rect.bottom;
-        (GetForegroundWindow() == h && GetAsyncKeyState(VK_ESCAPE as i32) < 0)
-            || (outside && GetAsyncKeyState(VK_LBUTTON as i32) < 0)
-    }
-}
+pub const NODE_BASE: u32 = 100;

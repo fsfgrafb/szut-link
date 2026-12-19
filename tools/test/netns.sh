@@ -23,12 +23,11 @@ ip link set client0 up
 "${remote[@]}" ip link set node0 up
 "${remote[@]}" ip addr add 192.0.2.2/24 dev node0
 "${remote[@]}" ip addr add 10.23.45.67/32 dev lo
-"${remote[@]}" ip addr add 10.23.46.1/24 dev node0
-"${remote[@]}" ip route add 239.23.45.67/32 dev node0 src 10.23.46.1
 "${remote[@]}" ./szut-link-server -c /dev/null &
 server=$!
 "${remote[@]}" python3 -u - <<'PY' &
-import asyncio,socket
+import asyncio, os
+from pathlib import Path
 class Echo(asyncio.DatagramProtocol):
     def connection_made(self,t):self.t=t
     def datagram_received(self,b,addr):
@@ -41,6 +40,15 @@ async def tcp(r,w):
     w.write(b'EOF')
     await w.drain()
     w.close()
+async def remote_fin(r,w):
+    # Receive the upload while the application still keeps its write half open.
+    w.write(b"ready")
+    w.write_eof()
+    try:
+        token = await asyncio.wait_for(r.readexactly(32), 4)
+        Path(os.environ['XDG_STATE_HOME'], 'after-fin').write_bytes(token)
+    finally:
+        w.close()
 async def flood(reader,writer):
     try:
         block=b'x'*32768
@@ -52,20 +60,16 @@ async def flood(reader,writer):
     finally:
         writer.close()
 async def main():
-    sock=socket.socket(type=socket.SOCK_DGRAM)
-    sock.bind(("",35003))
-    sock.setsockopt(socket.IPPROTO_IP,socket.IP_ADD_MEMBERSHIP,socket.inet_aton("239.23.45.67")+socket.inet_aton("10.23.46.1"))
-    await asyncio.get_running_loop().create_datagram_endpoint(Echo,sock=sock)
     await asyncio.get_running_loop().create_datagram_endpoint(Echo,local_addr=('10.23.45.67',35001))
     server=await asyncio.start_server(tcp,'10.23.45.67',35000)
     bulk=await asyncio.start_server(flood,'10.23.45.67',35002)
-    await asyncio.gather(server.serve_forever(),bulk.serve_forever())
+    reverse=await asyncio.start_server(remote_fin,'10.23.45.67',35003)
+    await asyncio.gather(server.serve_forever(),bulk.serve_forever(),reverse.serve_forever())
 asyncio.run(main())
 PY
 cat > "$XDG_STATE_HOME/test.toml" <<TOML
 routes=['10.0.0.0/8']
 exclude=['10.8.0.0/16']
-discovery=['10.23.46.255','239.23.45.67']
 ping_interval_secs=1
 pong_timeout_secs=2
 [[nodes]]
@@ -79,6 +83,14 @@ args=(-c "$XDG_STATE_HOME/test.toml")
 client=$!
 sleep .5
 ip route get 10.23.45.67 | grep szut0
+cat > "$XDG_STATE_HOME/candidate.toml" <<TOML
+[[nodes]]
+name='direct'
+address='10.23.45.67'
+TOML
+if ./szut-link -c "$XDG_STATE_HOME/candidate.toml" probe 2>"$XDG_STATE_HOME/probe.log"; then exit 1; fi
+grep -q 'direct probe would use active tunnel' "$XDG_STATE_HOME/probe.log"
+echo "Direct node probe cannot ride the active tunnel OK"
 if ip route get 10.8.0.1 2>/dev/null; then exit 1; fi
 ip route add 10.23.44.0/24 dev client0
 sleep .8
@@ -95,13 +107,6 @@ with socket.socket(socket.AF_INET,socket.SOCK_DGRAM,socket.IPPROTO_ICMP) as s:
     data,peer=s.recvfrom(2048)
     assert peer[0]=="10.23.45.67" and data[0]==0 and data[6:]==b"\x00\x1bhello"
     print("ICMP OK")
-for dest in ("10.23.46.255","239.23.45.67"):
-    with socket.socket(type=socket.SOCK_DGRAM) as s:
-        s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1)
-        s.sendto(b"find",(dest,35003))
-        data,peer=s.recvfrom(2048)
-        assert data==b"find" and peer[0]!=dest and peer[1]==35003
-        print("Discovery",dest,peer,"OK")
 PY
 # Independent namespaces let both clients allocate flow 1 to the same target.
 unshare -n sleep 45 &
@@ -144,15 +149,35 @@ if "${second[@]}" ip link show szut0 2>/dev/null; then exit 1; fi
 python3 "$XDG_STATE_HOME/peer.py"
 echo "Multi-client flow isolation and forced exit OK"
 python3 -u - <<'PY'
-import socket,os,concurrent.futures
+import socket,os,concurrent.futures,time
+from pathlib import Path
 socket.setdefaulttimeout(5)
 ip='10.23.45.67'
 with socket.socket(type=socket.SOCK_DGRAM) as s:
-    for n in [0,1,128,1300,1372]:
+    # Linux IP_MTU_DISCOVER = IP_PMTUDISC_DONT for the fragmentation cases.
+    s.setsockopt(socket.IPPROTO_IP,getattr(socket,"IP_MTU_DISCOVER",10),0)
+    for n in [0,1,128,1300,1372,1373,1472,4096,32768]:
         data=os.urandom(n)
         s.sendto(data,(ip,35001))
-        assert s.recvfrom(2048)==(data,(ip,35001))
-print("UDP OK")
+        assert s.recvfrom(65535)==(data,(ip,35001))
+    for _ in range(10):
+        packets = {os.urandom(128) for _ in range(16)}
+        for data in packets:
+            s.sendto(data,(ip,35001))
+        assert {s.recv(256) for _ in packets} == packets
+print("UDP fragmentation and short bursts OK")
+with socket.create_connection((ip,35003)) as s:
+    assert s.makefile('rb').read() == b"ready"
+    token = os.urandom(32)
+    s.sendall(token)
+    receipt = Path(os.environ['XDG_STATE_HOME'], 'after-fin')
+    for _ in range(150):
+        if receipt.exists() and receipt.read_bytes() == token:
+            break
+        time.sleep(.02)
+    else:
+        raise RuntimeError("reverse TCP after FIN did not reach the target")
+print("TCP remote half-close OK")
 def transfer(n):
     with socket.create_connection((ip,35000)) as s:
         data=os.urandom(n)
@@ -201,6 +226,7 @@ wait "$server" || true
 sleep .4
 if ip link show szut0 2>/dev/null; then exit 1; fi
 "${remote[@]}" ./szut-link-server -c /dev/null &
+restarted=$!
 sleep 2
 ip route get 10.23.45.67 | grep szut0
 python3 - <<'PY'
@@ -221,15 +247,42 @@ test -s "$XDG_STATE_HOME/szut-link-server/logs/current.log"
 echo "TUN cleanup and state OK"
 
 ./szut-link -c "$XDG_STATE_HOME/test.toml" check | grep 'Single / 64 KiB'
-python3 - <<'PY'
-import subprocess,os
-with subprocess.Popen(["./szut-link","-c",os.environ["XDG_STATE_HOME"]+"/test.toml","--exit-on-eof"], stdin=subprocess.PIPE,stderr=subprocess.PIPE,text=True) as proc:
+NODE_PID="$restarted" python3 - <<'PY'
+import os,signal,subprocess,time
+from pathlib import Path
+root = Path(os.environ["XDG_STATE_HOME"])
+state = root/"szut-link"/"last-node"
+cfg = root/"watchdog.toml"
+# The peer goes silent well before WebSocket Ping is due. Only the
+# application-level watchdog can trigger this reconnect in the allotted time.
+cfg.write_text("probe_interval_secs=1\nprobe_timeout_secs=1\nprobe_misses=2\n"
+               "routes=['10.23.45.67/32']\n[[nodes]]\nname='A'\naddress='192.0.2.2'\n")
+server = int(os.environ["NODE_PID"])
+log = root/"watchdog.log"
+def wait_for(text,count=1):
+    deadline = time.monotonic()+9
+    while time.monotonic()<deadline:
+        if log.read_text().count(text)>=count:
+            return
+        time.sleep(.05)
+    raise RuntimeError(log.read_text())
+with log.open("w") as stream, subprocess.Popen(["./szut-link","-c",cfg,"--exit-on-eof"], stdin=subprocess.PIPE,stderr=stream,stdout=subprocess.DEVNULL) as proc:
     try:
-        assert any("Tunnel ready" in line for line in proc.stderr)
+        wait_for("Tunnel ready")
+        wait_for("STATS ")
+        assert log.read_text().index('Tunnel ready') < log.read_text().index('STATS ')
+        os.kill(server,signal.SIGSTOP)
+        try:
+            wait_for("Disconnected: node unresponsive")
+        finally:
+            os.kill(server,signal.SIGCONT)
+        wait_for("Tunnel ready",2)
+        state.write_text("B")
         proc.stdin.close()
         assert proc.wait(5)==0
+        assert state.read_text()=="B"
     finally:
         if proc.poll() is None:proc.kill()
 PY
 if ip link show szut0 2>/dev/null; then exit 1; fi
-echo "Supervisor shutdown and default mode OK"
+echo "Node watchdog, supervised shutdown and last-node preservation OK"

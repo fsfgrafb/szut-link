@@ -18,7 +18,8 @@ def reflect(ws):
     ws.send(hello)
     for frame in ws:
         if frame[0] in (1, 2):
-            assert frame[5:] == b"192.0.2.111:35000"
+            probe = frame[0] == 2 and frame[5:] == b"127.0.0.1:9"
+            assert probe or frame[5:] == b"192.0.2.111:35000"
             ws.send(bytes([6]) + frame[1:5])
         elif frame[0] in (3, 4):
             ws.send(frame)
@@ -26,19 +27,20 @@ def reflect(ws):
 
 def exercise():
     target = ("192.0.2.111", 35000)
-    payload = os.urandom(256)
     with socket.socket(type=socket.SOCK_DGRAM) as udp:
         udp.settimeout(1)
-        for _ in range(6):
-            try:
-                udp.sendto(payload, target)
-                data, peer = udp.recvfrom(512)
-                assert peer == target and data == payload
-                break
-            except (TimeoutError, ConnectionResetError):
-                continue
-        else:
-            raise TimeoutError("no Wintun UDP reply")
+        for size in [256, 1372, 1373, 1472, 4096]:
+            payload = os.urandom(size)
+            for _ in range(3):
+                try:
+                    udp.sendto(payload, target)
+                    data, peer = udp.recvfrom(8192)
+                    if peer == target and data == payload:
+                        break
+                except (TimeoutError, ConnectionResetError):
+                    continue
+            else:
+                raise TimeoutError(f"no Wintun UDP reply for {size} bytes")
     with socket.create_connection(target, timeout=5) as tcp:
         tcp.sendall(payload)
         assert tcp.makefile("rb").read(len(payload)) == payload
@@ -60,12 +62,6 @@ with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
         time.sleep(0.5)
         subprocess.run([*args, "probe"], check=True, timeout=15)
         if "--probe-only" not in sys.argv:
-            subprocess.run(
-                [base / "szut-link-gui.exe", "--smoke", "--tun"],
-                env={**os.environ, "XDG_STATE_HOME": str(Path(tmp) / "gui-state")},
-                check=True,
-                timeout=40,
-            )
             from websockets.sync.server import serve
 
             fixture = serve(reflect, "127.0.0.1", 0, compression=None)
@@ -75,13 +71,17 @@ with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
             config.write_text(
                 config.read_text().replace("127.0.0.1", f"127.0.0.1:{port}")
             )
-            child = subprocess.Popen([*args, "--exit-on-eof"], stdin=subprocess.PIPE)
+            child = subprocess.Popen(
+                [base / "szut-link-gui.exe", "--smoke", "--tun", "--wait-for-traffic"]
+            )
             try:
-                for _ in range(35):
+                for _ in range(80):
+                    if child.poll() is not None:
+                        raise RuntimeError("GUI stopped before traffic validation")
                     log = Path("szut-link/logs/current.log")
-                    if log.exists() and "Tunnel ready" in log.read_text():
+                    if log.exists() and b"Tunnel ready" in log.read_bytes():
                         break
-                    time.sleep(1)
+                    time.sleep(0.2)
                 else:
                     raise RuntimeError("Wintun did not start")
                 routes = subprocess.check_output(["route", "print", "-4"])
@@ -97,7 +97,7 @@ with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
                         [line for line in routes.splitlines() if b"192.0.2.111" in line]
                     )
                     raise
-                child.stdin.close()
+                Path("smoke-ok").touch()
                 assert child.wait(10) == 0
                 time.sleep(1)
                 assert b"192.0.2.111" not in subprocess.check_output(

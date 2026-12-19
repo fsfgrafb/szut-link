@@ -4700,7 +4700,7 @@ dependencies = [
 
 [[package]]
 name = "szut-link"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -4717,12 +4717,14 @@ dependencies = [
  "raw-window-handle",
  "regex",
  "reqwest",
+ "resvg",
  "rpassword",
  "rustls",
  "serde",
  "slint",
  "smoltcp 0.12.0",
  "socket2",
+ "tiny-skia 0.12.0",
  "tokio",
  "tokio-tungstenite",
  "toml 0.9.12+spec-1.1.0",

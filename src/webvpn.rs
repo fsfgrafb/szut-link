@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod login_tests;
 pub mod wechat;
 use aes::{
     Aes128,
@@ -49,7 +51,7 @@ use reqwest::{
 use std::{sync::Arc, time::Duration};
 
 const ROOT: &str = "https://webvpn.szut.edu.cn";
-const CAS: &str = "https://webvpn.szut.edu.cn/https/77726476706e69737468656265737421f3f652d2342a7d44300d8db9d6562d/cas/";
+const CAS: &str = "/https/77726476706e69737468656265737421f3f652d2342a7d44300d8db9d6562d/cas/";
 const PROBE: &str = "/http/77726476706e69737468656265737421a1a70fcd7f7e3b02305adbf5/";
 const TICKET: &str = "wengine_vpn_ticketwebvpn_szut_edu_cn";
 
@@ -117,6 +119,92 @@ fn input(html: &str, name: &str) -> Result<String> {
 fn http_error(error: reqwest::Error) -> anyhow::Error {
     error.without_url().into()
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CodeSource {
+    Request,
+    Existing,
+}
+
+fn code_already_sent(status: &str, email: bool) -> Result<bool> {
+    match status.trim().trim_matches('"') {
+        "success" => Ok(false),
+        "valid" => Ok(true),
+        "unbind" if email => bail!("email not bound to a CAS account"),
+        _ => bail!("verification request rejected"),
+    }
+}
+
+pub const ACTIVATION_PROMPT: &str = "Current password to activate WebVPN: ";
+const PASSWORD_PATH: &str = "/im/securitycenter/modifyPwd/";
+
+fn activation_form<'a>(root: &Url, page: &Url, html: &'a str) -> Result<Option<(Url, &'a str)>> {
+    let on_password_page = page.path().ends_with(&format!("{PASSWORD_PATH}index.zf"));
+    if !on_password_page && !html.contains("upPwd") {
+        return Ok(None);
+    }
+    let form = regex::Regex::new(r#"(?is)<form\b[^>]*\sid\s*=\s*["']upPwd["'][^>]*>"#)?;
+    let action = regex::Regex::new(r#"(?i)\saction\s*=\s*["']([^"']+)["']"#)?;
+    let tag = form.find(html);
+    let target = tag
+        .and_then(|t| action.captures(t.as_str()))
+        .map(|attrs| page.join(&attrs[1]))
+        .transpose()?;
+    let target = match target {
+        Some(url) => url,
+        None if on_password_page => page.join("update.zf")?,
+        None => return Ok(None),
+    };
+    ensure!(
+        page.origin() == root.origin()
+            && target.origin() == root.origin()
+            && target
+                .path()
+                .ends_with(&format!("{PASSWORD_PATH}update.zf"))
+            && target.username().is_empty()
+            && target.password().is_none(),
+        "unexpected password form"
+    );
+    let fields = if let Some(tag) = tag {
+        let inner = &html[tag.end()..];
+        let end = regex::Regex::new(r"(?i)</form\s*>")?
+            .find(inner)
+            .context("unexpected password form")?;
+        &inner[..end.start()]
+    } else {
+        html
+    };
+    Ok(Some((target, fields)))
+}
+
+// The standard form uses two submitted pairs. Some versions also name a
+// confirmation input. Only use the names provided by this validated form.
+fn activation_fields(body: &str, encoded: &str) -> Result<Vec<(String, String)>> {
+    let mut fields = Vec::new();
+    for name in ["subOldPwd", "subNewPwd", "oldPassword", "newPassword"] {
+        fields.push((name.to_owned(), encoded.to_owned()));
+    }
+    let tags = regex::Regex::new(r"(?is)<input\b[^>]*>")?;
+    let name = regex::Regex::new(r#"(?i)\sname\s*=\s*["']([^"']+)["']"#)?;
+    let password = regex::Regex::new(r#"(?i)\stype\s*=\s*["']?password\b"#)?;
+    for tag in tags.find_iter(body) {
+        let Some(key) = name.captures(tag.as_str()) else {
+            continue;
+        };
+        let key = &key[1];
+        if (password.is_match(tag.as_str())
+            || matches!(
+                key,
+                "confirmPassword" | "repeatPassword" | "subConfirmPwd" | "rePassword"
+            ))
+            && !matches!(key, "username" | "url")
+            && !fields.iter().any(|(k, _)| k == key)
+        {
+            fields.push((key.to_owned(), encoded.to_owned()));
+        }
+    }
+    Ok(fields)
+}
+
 pub struct Session {
     jar: Arc<Jar>,
     client: Client,
@@ -125,6 +213,10 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn valid_header(header: &str) -> bool {
+        ticket(header).is_ok()
+    }
+
     pub fn new(header: Option<&str>) -> Result<Self> {
         let jar = Arc::new(Jar::default());
         let root = Url::parse(ROOT)?;
@@ -231,7 +323,8 @@ impl Session {
 
     async fn prepare(&self) -> Result<(String, String)> {
         let login = format!(
-            "{CAS}login?service=https%3A%2F%2Fwebvpn.szut.edu.cn%2Flogin%3Fcas_login%3Dtrue"
+            "{}login?service=https%3A%2F%2Fwebvpn.szut.edu.cn%2Flogin%3Fcas_login%3Dtrue",
+            self.root.join(CAS)?
         );
         let get = |url: String| async move {
             self.client
@@ -247,10 +340,11 @@ impl Session {
         };
         get(login.clone()).await?;
         self.client
-            .get(format!(
-                "{ROOT}/set-fingerprint?fingerprint=5a0b00fe6ae8277a4bfadd4e103f6e1c"
-            ))
-            .header("Referer", format!("{ROOT}/fingerprint"))
+            .get(
+                self.root
+                    .join("/set-fingerprint?fingerprint=5a0b00fe6ae8277a4bfadd4e103f6e1c")?,
+            )
+            .header("Referer", self.root.join("/fingerprint")?.as_str())
             .send()
             .await
             .map_err(http_error)?
@@ -263,11 +357,11 @@ impl Session {
     pub async fn authenticate(
         &self,
         identity: &str,
+        source: CodeSource,
         mut prompt: impl FnMut(&str) -> Result<String>,
     ) -> Result<()> {
-        let (login, html) = self.prepare().await?;
-        let execution = input(&html, "execution")?;
-        let (path, param) = if identity.contains('@') {
+        let email = identity.contains('@');
+        let (path, param) = if email {
             ("sendEmailYzm", "email")
         } else {
             ensure!(
@@ -276,31 +370,38 @@ impl Session {
             );
             ("sedsms", "mobile")
         };
-        let status = self
+        let (login, html) = self.prepare().await?;
+        let execution = input(&html, "execution")?;
+        let cas = self.root.join(CAS)?;
+        let existing = if source == CodeSource::Request {
+            let status = self
+                .client
+                .get(cas.join(&format!("v2/services/{path}"))?)
+                .query(&[(param, identity)])
+                .send()
+                .await
+                .map_err(http_error)?
+                .error_for_status()
+                .map_err(http_error)?
+                .text()
+                .await
+                .map_err(http_error)?;
+            code_already_sent(&status, email)?
+        } else {
+            true
+        };
+        let key: PublicKey = self
             .client
-            .get(format!("{CAS}v2/services/{path}"))
-            .query(&[(param, identity)])
+            .get(cas.join("v2/getPubKey")?)
             .send()
             .await
             .map_err(http_error)?
-            .text()
-            .await
-            .map_err(http_error)?;
-        let status = status.trim().trim_matches('"');
-        ensure!(
-            matches!(status, "success" | "valid"),
-            "verification request rejected"
-        );
-        let key: PublicKey = self
-            .client
-            .get(format!("{CAS}v2/getPubKey"))
-            .send()
-            .await
+            .error_for_status()
             .map_err(http_error)?
             .json()
             .await
             .map_err(http_error)?;
-        let code = prompt(if status == "valid" {
+        let code = prompt(if existing {
             "Existing verification code: "
         } else {
             "Verification code: "
@@ -321,29 +422,28 @@ impl Session {
             .send()
             .await
             .map_err(http_error)?;
-        if response
-            .url()
-            .path()
-            .ends_with("/im/securitycenter/modifyPwd/index.zf")
-        {
-            let page = response.url().clone();
-            ensure!(
-                page.host_str() == Some("webvpn.szut.edu.cn"),
-                "unexpected form host"
-            );
-            let body = response.text().await.map_err(http_error)?;
-            let username = input(&body, "username")?;
-            let return_url = input(&body, "url")?;
+        let page = response.url().clone();
+        let body = response
+            .error_for_status()
+            .map_err(http_error)?
+            .text()
+            .await
+            .map_err(http_error)?;
+        if let Some((target, form)) = activation_form(&self.root, &page, &body)? {
+            let username = input(form, "username")?;
+            let url = input(form, "url")?;
             let ajax = |path: &str| -> Result<reqwest::RequestBuilder> {
                 Ok(self
                     .check
-                    .get(page.join(path)?)
+                    .get(target.join(path)?)
                     .header("Referer", page.as_str())
                     .header("X-Requested-With", "XMLHttpRequest"))
             };
             let public = ajax("getPublicKey.zf")?
                 .send()
                 .await
+                .map_err(http_error)?
+                .error_for_status()
                 .map_err(http_error)?
                 .text()
                 .await
@@ -353,19 +453,15 @@ impl Session {
                 modulus: modulus.into(),
                 exponent: exponent.into(),
             };
-            let old = key.encode(&prompt(
-                "CAS requires a password update. Current password: ",
-            )?)?;
-            let new = prompt("New password: ")?;
-            ensure!(
-                new == prompt("Confirm new password: ")?,
-                "password confirmation mismatch"
-            );
-            let new = key.encode(&new)?;
+            let encoded = key.encode(&prompt(ACTIVATION_PROMPT)?)?;
+            let mut fields = activation_fields(form, &encoded)?;
+            fields.extend([("username".into(), username), ("url".into(), url)]);
             let allowed = ajax("checkMmcl.zf")?
-                .query(&[("subNewPwd", &new)])
+                .query(&[("subNewPwd", &encoded)])
                 .send()
                 .await
+                .map_err(http_error)?
+                .error_for_status()
                 .map_err(http_error)?
                 .text()
                 .await
@@ -373,19 +469,14 @@ impl Session {
             ensure!(allowed.trim() == "true", "password policy rejected");
             let result = self
                 .check
-                .post(page.join("update.zf")?)
+                .post(target)
                 .header("Origin", ROOT)
                 .header("Referer", page.as_str())
-                .form(&[
-                    ("username", &username),
-                    ("url", &return_url),
-                    ("subOldPwd", &old),
-                    ("subNewPwd", &new),
-                    ("oldPassword", &old),
-                    ("newPassword", &new),
-                ])
+                .form(&fields)
                 .send()
                 .await
+                .map_err(http_error)?
+                .error_for_status()
                 .map_err(http_error)?
                 .text()
                 .await
@@ -395,7 +486,7 @@ impl Session {
                 "CAS password update could not be confirmed"
             );
             self.client
-                .get(format!("{ROOT}/login?cas_login=true"))
+                .get(self.root.join("/login?cas_login=true")?)
                 .send()
                 .await
                 .map_err(http_error)?
