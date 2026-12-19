@@ -80,7 +80,17 @@ with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
                     raise RuntimeError("Wintun did not start")
                 routes = subprocess.check_output(["route", "print", "-4"])
                 assert b"192.0.2.111" in routes
-                exercise()
+                try:
+                    exercise()
+                except OSError:
+                    subprocess.run(
+                        ["netsh", "interface", "ipv4", "show", "addresses", "szut0"],
+                        check=False,
+                    )
+                    print(
+                        [line for line in routes.splitlines() if b"192.0.2.111" in line]
+                    )
+                    raise
                 child.stdin.close()
                 assert child.wait(10) == 0
                 time.sleep(1)

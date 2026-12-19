@@ -349,6 +349,9 @@ pub async fn run(
     let mut listener = tcp_listener.context("TCP disabled")?;
     let (mut datagrams, _replies) = udp.context("UDP disabled")?.split();
     let (mut sink, mut packets) = stack.split();
+    #[cfg(windows)]
+    let tun = create_tun(config, peer).await?;
+    #[cfg(unix)]
     let tun = create_tun(config, peer)?;
     logging::log("Tunnel ready");
     let up = Cell::new(0u64);

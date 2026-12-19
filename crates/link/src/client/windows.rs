@@ -83,7 +83,7 @@ fn sync(config: &Config, peer: Ipv4Addr, index: u32) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn create_tun(config: &Config, peer: Ipv4Addr) -> Result<Tun> {
+pub(super) async fn create_tun(config: &Config, peer: Ipv4Addr) -> Result<Tun> {
     let dll = std::env::current_exe()?.with_file_name("wintun.dll");
     // SAFETY: use only the administrator-installed Wintun DLL, never search the PATH.
     let library = unsafe { wintun::load_from_path(dll) }
@@ -91,9 +91,27 @@ pub(super) fn create_tun(config: &Config, peer: Ipv4Addr) -> Result<Tun> {
     let adapter = wintun::Adapter::create(&library, "szut0", "szut-link", None)
         .context("create Wintun adapter (administrator required)")?;
     let index = adapter.get_adapter_index()?;
-    adapter.set_network_addresses_tuple("198.18.0.1".parse()?, "255.255.255.255".parse()?, None)?;
-    adapter.set_mtu(1400)?;
     let session = Arc::new(adapter.start_session(0x400000)?);
+    adapter.set_mtu(1400)?;
+    // A route may be visible before Windows has a usable source address.
+    let mut row = MIB_UNICASTIPADDRESS_ROW::default();
+    // SAFETY: all IP Helper calls use a local row and the live adapter index.
+    unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+    row.InterfaceIndex = index;
+    row.Address = addr(Ipv4Addr::new(198, 18, 0, 1));
+    row.OnLinkPrefixLength = 32;
+    check(unsafe { CreateUnicastIpAddressEntry(&row) }).context("assign Wintun IPv4")?;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            check(unsafe { GetUnicastIpAddressEntry(&mut row) })?;
+            if row.DadState == IpDadStatePreferred && !row.SkipAsSource {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("waiting for Wintun source address")??;
     sync(config, peer, index)?;
     let (tx, rx) = mpsc::channel(256);
     let reader = session.clone();

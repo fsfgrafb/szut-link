@@ -113,6 +113,10 @@ jobs:
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/link/Cargo.toml","rb"))["package"]["version"])')
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           tag="v$version"
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "A newer commit is being tested. Skip this release."
+            exit 0
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "$tag already exists, skipping."
             exit 0
