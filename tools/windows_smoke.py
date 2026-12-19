@@ -1,12 +1,49 @@
 """On an isolated Windows runner, test a loopback node and a documentation-only /32."""
 
 import os
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import chdir
 from pathlib import Path
+
+
+def reflect(ws):
+    # Terminate flows here: dialing the test /32 on this host would loop into Wintun.
+    hello = ws.recv(timeout=5)
+    assert hello == b"SZUT-LINK/1:64"
+    ws.send(hello)
+    for frame in ws:
+        if frame[0] in (1, 2):
+            assert frame[5:] == b"192.0.2.111:35000"
+            ws.send(bytes([6]) + frame[1:5])
+        elif frame[0] in (3, 4):
+            ws.send(frame)
+
+
+def exercise():
+    target = ("192.0.2.111", 35000)
+    payload = os.urandom(256)
+    with socket.socket(type=socket.SOCK_DGRAM) as udp:
+        udp.settimeout(1)
+        for _ in range(6):
+            try:
+                udp.sendto(payload, target)
+                data, peer = udp.recvfrom(512)
+                assert peer == target and data == payload
+                break
+            except (TimeoutError, ConnectionResetError):
+                continue
+        else:
+            raise TimeoutError("no Wintun UDP reply")
+    with socket.create_connection(target, timeout=5) as tcp:
+        tcp.sendall(payload)
+        assert tcp.makefile("rb").read(len(payload)) == payload
+    print("Windows Wintun UDP and TCP OK")
+
 
 base = Path("dist/windows").resolve()
 exe = base / "szut-link.exe"
@@ -23,6 +60,15 @@ with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
         time.sleep(0.5)
         subprocess.run([*args, "probe"], check=True, timeout=15)
         if "--probe-only" not in sys.argv:
+            from websockets.sync.server import serve
+
+            fixture = serve(reflect, "127.0.0.1", 0, compression=None)
+            threading.Thread(target=fixture.serve_forever, daemon=True).start()
+            port = fixture.socket.getsockname()[1]
+            config = Path("config.toml")
+            config.write_text(
+                config.read_text().replace("127.0.0.1", f"127.0.0.1:{port}")
+            )
             child = subprocess.Popen([*args, "--exit-on-eof"], stdin=subprocess.PIPE)
             try:
                 for _ in range(35):
@@ -34,6 +80,7 @@ with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
                     raise RuntimeError("Wintun did not start")
                 routes = subprocess.check_output(["route", "print", "-4"])
                 assert b"192.0.2.111" in routes
+                exercise()
                 child.stdin.close()
                 assert child.wait(10) == 0
                 time.sleep(1)
@@ -44,6 +91,7 @@ with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
                 if child.poll() is None:
                     child.kill()
                 child.wait()
+                fixture.shutdown()
     finally:
         proc.terminate()
         proc.wait()

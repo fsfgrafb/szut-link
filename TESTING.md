@@ -13,7 +13,7 @@
 ## v0.2.0
 
 - Debian 隔离环境已验证新增、编辑、删除最后一个节点、实时统计、测延迟、动态加减路由、Ping、定向广播和组播查询的响应来源。
-- Windows 在仓库根目录运行 `cargo build -p szut-link --release --locked` 和 `./deploy/windows.ps1`。普通用户运行 `python tools/windows_smoke.py --probe-only` 验证回环握手。无其他隧道的管理员测试机可去掉参数，验证 Wintun 和临时 /32 路由的创建、回收。
+- Windows 在仓库根目录运行 `cargo build -p szut-link --release --locked` 和 `./deploy/windows.ps1`。普通用户运行 `python tools/windows_smoke.py --probe-only` 验证回环握手。无其他隧道的管理员测试机安装 `websockets==15.0.1` 后可去掉参数，使用本机回声节点验证 Wintun 的 TCP/UDP 流量及临时 /32 路由的创建、回收。
 - 真机待验收包括微信扫码后的会话验证、短信和改密交互、实际 Wi-Fi 切换、跨主机游戏发现与 Windows 实际业务流量。扫码时检查官方页面显示二维码，完成后验证会话并执行 probe。不要在日志中保存二维码、验证码或 Cookie。
 
 ## 快速回归
