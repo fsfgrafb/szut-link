@@ -11,20 +11,17 @@ mkdir -p "$out"
 for name in szut-link szut-link-server; do
     install -Dm755 "$bin/$name" "$stage/usr/local/bin/$name"
 done
-install -Dm755 "$bin/szut-link-gui" "$stage/usr/local/bin/szut-link-gui"
-install -Dm644 deploy/szut-link.desktop "$stage/usr/share/applications/szut-link.desktop"
 install -Dm644 deploy/szut-link-server.service "$stage/etc/systemd/system/szut-link-server.service"
 install -d "$stage/usr/share/doc/szut-link/examples"
 install -m644 examples/*.toml "$stage/usr/share/doc/szut-link/examples/"
 install -m644 README.md "$stage/usr/share/doc/szut-link/"
 tar --owner=0 --group=0 -czf "$out/szut-link-linux-amd64.tar.gz" -C "$stage" usr etc
 
-# Independent client, desktop and server packages. No automatic listener on install.
-for name in szut-link szut-link-server szut-link-gui; do
+# Independent client and server packages. No automatic listener on install.
+for name in szut-link szut-link-server; do
     root="$stage/$name"
     install -d "$root/DEBIAN"
     install -Dm755 "$stage/usr/local/bin/$name" "$root/usr/bin/$name"
-    section="Section: net"
     arch=amd64
     deps='libc6 (>= 2.36)'
     case "$name" in
@@ -38,10 +35,6 @@ for name in szut-link szut-link-server szut-link-gui; do
             install -Dm644 deploy/szut-link-server.service "$root/lib/systemd/system/$name.service"
             sed -i 's|/usr/local/bin/|/usr/bin/|' "$root/lib/systemd/system/$name.service"
             ;;
-        szut-link-gui)
-            deps="szut-link (= $version), libgtk-3-0, pkexec"
-            install -Dm644 deploy/szut-link.desktop "$root/usr/share/applications/szut-link.desktop"
-            ;;
     esac
     cat > "$root/DEBIAN/control" <<CONTROL
 Package: $name
@@ -49,9 +42,9 @@ Version: $version
 Architecture: $arch
 Maintainer: szut-link contributors <noreply@localhost>
 Depends: $deps
-$section
+Section: net
 Description: $name for IPv4 TCP and UDP forwarding over WebSocket
 CONTROL
     dpkg-deb --root-owner-group --build "$root" "$out/${name}_${version}_${arch}.deb"
 done
-(cd "$out" && sha256sum szut-link-linux-amd64.tar.gz "szut-link_${version}_amd64.deb" "szut-link-server_${version}_amd64.deb" "szut-link-gui_${version}_amd64.deb" > SHA256SUMS)
+(cd "$out" && sha256sum szut-link-linux-amd64.tar.gz "szut-link_${version}_amd64.deb" "szut-link-server_${version}_amd64.deb" > SHA256SUMS)

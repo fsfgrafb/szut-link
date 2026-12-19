@@ -5,17 +5,25 @@ Debian 12+ 和 Windows x64 的 IPv4 透明代理。默认接管 `10.0.0.0/8`，�
 ### 节点
 
 ```sh
-sudo apt install ./szut-link-server_0.3.1_amd64.deb
+sudo apt install ./szut-link-server_0.3.2_amd64.deb
 sudo systemctl daemon-reload
 sudo systemctl enable --now szut-link-server
 ```
 
 也可直接运行 `szut-link-server`。默认监听 `0.0.0.0:8898`，可在 [server.toml](examples/server.toml) 中配置，默认路径为 `/etc/szut-link/server.toml`。直连使用明文 WebSocket，节点允许转发到可达地址，只在可信网络开放。
 
-### 客户端
+### Windows x64 客户端
+
+解压 Windows zip，右键 `szut-link-gui.exe` 以管理员身份运行，也可单独使用 `szut-link.exe`。保留同目录的 [Wintun](https://www.wintun.net/) DLL。微信扫码在窗口或终端完成。
+
+窗口支持节点管理、测速和实时流量。无需 Python 或浏览器组件。
+
+### Debian 命令行客户端
+
+已有旧版桌面包时，在下面的安装命令末尾追加 `szut-link-gui-` 同时卸载旧版窗口。
 
 ```sh
-sudo apt install ./szut-link_0.3.1_amd64.deb
+sudo apt install ./szut-link_0.3.2_amd64.deb
 sudo szut-link
 ```
 
@@ -25,19 +33,6 @@ Ctrl+C 退出。自 v0.1.1 起统一使用一条 WebSocket，删除启动参数 
 
 [WebVPN 节点](examples/webvpn.toml) 设置 `via = "webvpn"`，先执行 `sudo szut-link login`，可用 `sudo szut-link probe` 验证连接。`logout` 清除缓存。日志位于运行用户的 `~/.local/state/szut-link/logs/`。
 
-### 可选桌面程序
-
-```sh
-sudo apt install ./szut-link_0.3.1_amd64.deb ./szut-link-gui_0.3.1_amd64.deb
-szut-link-gui
-```
-
-原生窗口无需 Python。Debian 使用 GTK 3，连接时通过 pkexec 授权。可管理节点、测延迟、查看实时流量和登录 WebVPN。点“微信扫码”直接显示二维码，终端可运行 `sudo szut-link login --wechat`。
-
-### Windows x64 客户端
-
-解压 Windows zip，右键 `szut-link-gui.exe` 以管理员身份运行，也可单独使用 `szut-link.exe`。保留同目录的 [Wintun](https://www.wintun.net/) DLL。微信扫码在窗口或终端完成。
-
 ### 游戏与诊断
 
 升级节点后支持 IPv4 Ping。节点需允许当前服务用户使用 Linux ping socket。局域网发现默认关闭，可在首个 `[[nodes]]` 前填写 `discovery = ["10.23.46.255", "239.23.45.67"]`，按实际子网广播地址和游戏组播地址替换。支持主动查询和单播回复，不能代替完整二层局域网。
@@ -46,4 +41,4 @@ szut-link-gui
 
 ## 发布
 
-[GitHub Releases](https://github.com/fsfgrafb/szut-link/releases) 提供 Debian 安装包、完整压缩包和 SHA256SUMS。更新 `crates/link/Cargo.toml` 版本并同步 Cargo.lock，合入 main 后通过 CI 即发布新版本。
+[GitHub Releases](https://github.com/fsfgrafb/szut-link/releases) 提供 Debian 安装包、完整压缩包和 SHA256SUMS。同步更新主包与 gui 的版本和锁文件，合入 main 后通过 CI 即发布新版本。

@@ -1,4 +1,4 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![windows_subsystem = "windows"]
 mod config;
 mod smoke;
 mod ui;
@@ -18,30 +18,14 @@ use ui::*;
 fn sibling(name: &str) -> Result<PathBuf> {
     Ok(env::current_exe()?.with_file_name(format!("{name}{}", env::consts::EXE_SUFFIX)))
 }
-fn command(path: PathBuf) -> Command {
-    #[allow(unused_mut)]
-    let mut cmd = Command::new(path);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    cmd
-}
-fn cli(_elevate: bool) -> Result<Command> {
-    let exe = sibling("szut-link")?;
-    #[cfg(target_os = "linux")]
-    if _elevate && unsafe { libc::geteuid() } != 0 {
-        let mut cmd = Command::new("pkexec");
-        cmd.arg(exe);
-        return Ok(cmd);
-    }
-    Ok(command(exe))
+fn cli() -> Result<Command> {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(sibling("szut-link")?);
+    cmd.creation_flags(0x08000000);
+    Ok(cmd)
 }
 fn paths() -> Result<Config> {
-    let home = PathBuf::from(
-        env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).context("没有用户目录")?,
-    );
+    let home = PathBuf::from(env::var_os("USERPROFILE").context("没有用户目录")?);
     let path = |var: &str, default: &str| {
         env::var_os(var)
             .map(PathBuf::from)
@@ -52,7 +36,7 @@ fn paths() -> Result<Config> {
     let state = path("XDG_STATE_HOME", ".local/state").join("last-node");
     if !file.exists() {
         ensure!(
-            cli(false)?.arg("nodes").output()?.status.success(),
+            cli()?.arg("nodes").output()?.status.success(),
             "无法创建初始配置"
         );
     }
@@ -206,7 +190,7 @@ impl App {
         let mut cmd = match mode {
             Mode::Tunnel | Mode::Probe => {
                 let node = &self.cfg.nodes[self.index.context("请选择节点")?];
-                let mut c = cli(mode == Mode::Tunnel || node.via == "webvpn")?;
+                let mut c = cli()?;
                 c.arg("-c")
                     .arg(&self.cfg.path)
                     .arg("--node")
@@ -218,7 +202,7 @@ impl App {
                     });
                 c
             }
-            _ => cli(true)?,
+            _ => cli()?,
         };
         if mode == Mode::Login {
             cmd.arg("login-ui");

@@ -4,7 +4,7 @@
 
 - `crates/link` 提供 TUN、转发协议、WebVPN 登录和会话、日志及节点服务。两个 CLI 负责参数、交互、信号和重连生命周期。
 - `crates/config` 解析 IPv4 端点和服务端配置。默认端口 8898。
-- 可选的 `gui` Rust 包共享节点编辑与进程控制逻辑，Windows 使用 Win32，Debian 使用 GTK 3。它验证编辑后的配置并调用客户端，关闭管道通知 CLI 退出。无需常驻守护进程。
+- 可选的 `gui` Rust 包共享节点编辑与进程控制逻辑，独立使用 Windows 原生 Win32 API。它验证编辑后的配置并调用客户端，关闭管道通知 CLI 退出。无需常驻守护进程。
 - `crates/stack-probe`、`crates/routes` 保留原型和验证用例。运行时的路由逻辑位于客户端库。
 
 ## 数据路径
@@ -67,7 +67,7 @@ v0.1.1 每个客户端只连当前节点的一条 WebSocket，TCP 读取上限 6
 
 ## 构建
 
-在 Debian amd64 的项目根目录运行 `cargo build --workspace --release --locked`，执行 `bash deploy/package.sh` 生成三个独立 deb 和一个完整 tar 包。仅构建节点可用 `cargo build -p szut-link --no-default-features --bin szut-link-server --release --locked`。图形端在当前用户配置目录保存节点，Linux 网络 CLI 经 pkexec 提权，登录和续期使用提权用户缓存。Linux 桌面端编译需要 libgtk-3-dev，运行需要 GTK 3 和 pkexec。CLI 和节点无需图形依赖。deb 安装至 /usr/bin，tar 包为 /usr/local/bin，避免混装。
+在 Debian amd64 的项目根目录运行 `cargo build --workspace --release --locked`，执行 `bash deploy/package.sh` 生成三个独立 deb 和一个完整 tar 包。仅构建节点可用 `cargo build -p szut-link --no-default-features --bin szut-link-server --release --locked`。图形端在当前用户配置目录保存节点，CLI 和节点无需图形依赖。deb 安装至 /usr/bin，tar 包为 /usr/local/bin，避免混装。
 
 
-Windows 使用 `cargo build --release --locked -p szut-link -p szut-link-gui`，执行 `./deploy/windows.ps1` 打包。网络核心和桌面窗口均不需要 Python。
+Windows 使用 `cargo build --release --locked -p szut-link`、`cargo build --release --locked --manifest-path gui/Cargo.toml --target-dir target`，执行 `./deploy/windows.ps1` 打包。网络核心和桌面窗口均不需要 Python。

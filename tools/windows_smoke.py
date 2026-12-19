@@ -60,6 +60,12 @@ with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
         time.sleep(0.5)
         subprocess.run([*args, "probe"], check=True, timeout=15)
         if "--probe-only" not in sys.argv:
+            subprocess.run(
+                [base / "szut-link-gui.exe", "--smoke", "--tun"],
+                env={**os.environ, "XDG_STATE_HOME": str(Path(tmp) / "gui-state")},
+                check=True,
+                timeout=40,
+            )
             from websockets.sync.server import serve
 
             fixture = serve(reflect, "127.0.0.1", 0, compression=None)

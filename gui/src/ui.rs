@@ -52,11 +52,7 @@ pub const ITEMS: &[(Kind, &str, i32, i32, i32, i32)] = &[
     (Label, "", 20, 392, 460, 62),
 ];
 thread_local! {pub static EVENT:Cell<Option<usize>>=const{Cell::new(None)};}
-#[cfg(windows)]
 #[path = "win.rs"]
-mod platform;
-#[cfg(target_os = "linux")]
-#[path = "gtk.rs"]
 mod platform;
 pub use platform::Ui;
 

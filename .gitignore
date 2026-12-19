@@ -20,3 +20,5 @@ __pycache__/
 /server.toml
 /logs/
 /state/
+
+/gui/target/

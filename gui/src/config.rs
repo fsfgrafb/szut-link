@@ -102,11 +102,7 @@ impl Config {
             file.sync_all()?;
             drop(file);
             if !nodes.is_empty() {
-                let check = super::cli(false)?
-                    .arg("-c")
-                    .arg(&tmp)
-                    .arg("check")
-                    .output()?;
+                let check = super::cli()?.arg("-c").arg(&tmp).arg("check").output()?;
                 ensure!(
                     check.status.success(),
                     "{}",

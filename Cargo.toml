@@ -1,3 +1,4 @@
 [workspace]
-members = ["crates/routes", "crates/stack-probe", "crates/config","crates/link", "gui"]
+members = ["crates/routes", "crates/stack-probe", "crates/config","crates/link"]
+exclude = ["gui"]
 resolver = "3"
