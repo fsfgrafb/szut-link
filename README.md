@@ -5,22 +5,21 @@ Debian 12+ amd64 的 IPv4 TCP/UDP 透明代理。默认接管 `10.0.0.0/8`，保
 ### 节点
 
 ```sh
-sudo apt install ./szut-link-server_0.1.0_amd64.deb
+sudo apt install ./szut-link-server_0.1.1_amd64.deb
 sudo systemctl daemon-reload
 sudo systemctl enable --now szut-link-server
 ```
 
-也可直接运行 `szut-link-server`。默认监听 `0.0.0.0:8898`，可用 [server.toml](examples/server.toml) 配置。直连使用明文 WebSocket，节点允许转发到可达地址，只在可信网络开放。
+也可直接运行 `szut-link-server`。默认监听 `0.0.0.0:8898`，可在 [server.toml](examples/server.toml) 中配置，默认路径为 `/etc/szut-link/server.toml`。直连使用明文 WebSocket，节点允许转发到可达地址，只在可信网络开放。
 
 ### 客户端
 
 ```sh
-sudo apt install ./szut-link_0.1.0_amd64.deb
+sudo apt install ./szut-link_0.1.1_amd64.deb
 sudo szut-link
-sudo szut-link --low-latency
 ```
 
-两种启动方式任选其一，Ctrl+C 退出。标准模式共用一条连接，TCP 每次最多读取 64 KiB。低延迟模式使用 16 KiB，分开传输 TCP/UDP，可能增加 CPU 占用，仅本次生效。纯游戏不保证降延迟。请先升级节点再升级客户端。
+Ctrl+C 退出。自 v0.1.1 起统一使用一条 WebSocket，删除启动参数 `--low-latency` 即可升级。旧 TOML 的 `mode` 可删除。首次部署先升级节点。
 
 首次运行生成 [client.toml](examples/client.toml)，预置直连 `10.18.47.77`。配置位于运行用户的 `~/.config/szut-link/`。默认恢复上次节点，异常时选择第一项。可用 `--node 名称` 指定节点。
 
@@ -29,7 +28,7 @@ sudo szut-link --low-latency
 ### 可选桌面程序
 
 ```sh
-sudo apt install ./szut-link_0.1.0_amd64.deb ./szut-link-gui_0.1.0_all.deb
+sudo apt install ./szut-link_0.1.1_amd64.deb ./szut-link-gui_0.1.1_all.deb
 szut-link-gui
 ```
 

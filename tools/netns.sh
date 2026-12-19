@@ -20,7 +20,7 @@ ip link set client0 up
 "${remote[@]}" ip link set node0 up
 "${remote[@]}" ip addr add 192.0.2.2/24 dev node0
 "${remote[@]}" ip addr add 10.23.45.67/32 dev lo
-"${remote[@]}" ./szut-link-server &
+"${remote[@]}" ./szut-link-server -c /dev/null &
 server=$!
 "${remote[@]}" python3 -u - <<'PY' &
 import asyncio
@@ -28,7 +28,7 @@ class Echo(asyncio.DatagramProtocol):
     def connection_made(self,t):self.t=t
     def datagram_received(self,b,addr):
         with self.t.get_extra_info("socket").dup() as sock:
-            sock.sendto(str(addr[1]).encode() if b==b'port?' else b,addr)
+            sock.sendto(b,addr)
 async def tcp(r,w):
     while data:=await r.read(65536):
         w.write(data)
@@ -64,22 +64,58 @@ address='192.0.2.2'
 TOML
 sleep .3
 args=(-c "$XDG_STATE_HOME/test.toml")
-if [[ ${SZUT_MODE:-single} == split ]]; then
-  args+=(--low-latency)
-  ./szut-link "${args[@]}" check | grep 'low latency / Split / 16 KiB'
-fi
 ./szut-link "${args[@]}" probe
 ./szut-link "${args[@]}" &
 client=$!
 sleep .5
 ip route get 10.23.45.67 | grep szut0
 if ip route get 10.8.0.1 2>/dev/null; then exit 1; fi
+# Independent namespaces let both clients allocate flow 1 to the same target.
+unshare -n sleep 45 &
+other=$!
+sleep .1
+second=(nsenter -t "$other" -n)
+ip link add client1 type veth peer name node1
+ip link set node1 netns "$peer"
+ip link set client1 netns "$other"
+"${remote[@]}" ip addr add 192.0.2.6/30 dev node1
+"${remote[@]}" ip link set node1 up
+"${second[@]}" ip link set lo up
+"${second[@]}" ip addr add 192.0.2.5/30 dev client1
+"${second[@]}" ip link set client1 up
+sed s/192.0.2.2/192.0.2.6/ "$XDG_STATE_HOME/test.toml" > "$XDG_STATE_HOME/other.toml"
+XDG_STATE_HOME="$XDG_STATE_HOME/other" "${second[@]}" ./szut-link -c "$XDG_STATE_HOME/other.toml" &
+other_client=$!
+sleep .6
+cat > "$XDG_STATE_HOME/peer.py" <<'PY'
+import os,socket
+socket.setdefaulttimeout(4)
+host="10.23.45.67"
+with socket.create_connection((host,35000)) as tcp,socket.socket(type=socket.SOCK_DGRAM) as udp:
+    udp.connect((host,35001))
+    for i in range(50):
+        token=os.urandom(96)
+        tcp.sendall(token)
+        udp.send(token)
+        assert tcp.recv(len(token),socket.MSG_WAITALL)==token
+        assert udp.recv(256)==token
+PY
+"${second[@]}" python3 "$XDG_STATE_HOME/peer.py" &
+other_test=$!
+python3 "$XDG_STATE_HOME/peer.py"
+wait "$other_test"
+kill -KILL "$other_client"
+wait "$other_client" || true
+sleep .2
+if "${second[@]}" ip link show szut0 2>/dev/null; then exit 1; fi
+python3 "$XDG_STATE_HOME/peer.py"
+echo "Multi-client flow isolation and forced exit OK"
 python3 -u - <<'PY'
 import socket,os,concurrent.futures
 socket.setdefaulttimeout(5)
 ip='10.23.45.67'
 with socket.socket(type=socket.SOCK_DGRAM) as s:
-    for n in [0,1,128,1300]:
+    for n in [0,1,128,1300,1372]:
         data=os.urandom(n)
         s.sendto(data,(ip,35001))
         assert s.recvfrom(2048)==(data,(ip,35001))
@@ -99,19 +135,9 @@ print("8 concurrent TCP OK")
 transfer(1024*1024)
 print("1 MiB OK")
 PY
-if [[ ${SZUT_MODE:-single} == split ]]; then
 python3 -u - <<'PY'
-import socket, subprocess, time, re
+import socket, time
 target="10.23.45.67"
-# Only sockets in this temporary client namespace participate.
-stats=subprocess.check_output(["ss","-HntioO","state","established","dst","192.0.2.2:8898"],text=True)
-ports={}
-for line in stats.splitlines():
-    port=int(re.search(r"192\.0\.2\.1:(\d+)",line)[1])
-    ports[port]=int(re.search(r"bytes_sent:(\d+)",line)[1])
-assert len(ports)==2, stats
-udp,tcp=sorted(ports,key=ports.get)
-assert ports[tcp]>1_000_000 and ports[udp]<100_000,ports
 # Backpressure from four readers must not prevent UDP echo or another TCP flow.
 from contextlib import ExitStack
 with ExitStack() as stack:
@@ -135,42 +161,13 @@ with ExitStack() as stack:
         probe.sendall(b'ok')
         assert probe.recv(2,socket.MSG_WAITALL)==b'ok'
 print("4 stalled readers: UDP and independent TCP OK")
-def drop(port):
-    subprocess.run(["ss","-Knt","dst","192.0.2.2:8898","sport","=",str(port)],check=True)
-def check(stream):
-    stream.sendall(b'x')
-    assert stream.recv(1)==b'x'
-with socket.create_connection((target,35000),timeout=2) as stream:
-    check(stream)
-    drop(udp)
-    for _ in range(30):
-        check(stream)
-        time.sleep(.08)
-print("TCP stream survived UDP failure")
-with socket.socket(type=socket.SOCK_DGRAM) as game:
-    game.settimeout(1)
-    game.connect((target,35001))
-    def source():
-        game.send(b'port?')
-        return game.recv(32)
-    original=source()
-    drop(tcp)
-    for _ in range(30):
-        assert source()==original
-        time.sleep(.08)
-with socket.create_connection((target,35000),timeout=2) as stream:
-    check(stream)
-print("UDP mapping survived TCP failure, both lanes recovered")
 PY
-grep -q 'UDP reconnected' "$XDG_STATE_HOME/szut-link/logs/current.log"
-grep -q 'TCP reconnected' "$XDG_STATE_HOME/szut-link/logs/current.log"
-fi
 sleep 3
 kill -TERM "$server"
 wait "$server" || true
 sleep .4
 if ip link show szut0 2>/dev/null; then exit 1; fi
-"${remote[@]}" ./szut-link-server &
+"${remote[@]}" ./szut-link-server -c /dev/null &
 sleep 2
 ip route get 10.23.45.67 | grep szut0
 python3 - <<'PY'
@@ -190,7 +187,7 @@ test -s "$XDG_STATE_HOME/szut-link/logs/current.log"
 test -s "$XDG_STATE_HOME/szut-link-server/logs/current.log"
 echo "TUN cleanup and state OK"
 
-./szut-link -c "$XDG_STATE_HOME/test.toml" check | grep 'standard / Single / 64 KiB'
+./szut-link -c "$XDG_STATE_HOME/test.toml" check | grep 'Single / 64 KiB'
 python3 - <<'PY'
 import subprocess,os
 with subprocess.Popen(["./szut-link","-c",os.environ["XDG_STATE_HOME"]+"/test.toml","--exit-on-eof"], stdin=subprocess.PIPE,stderr=subprocess.PIPE,text=True) as proc:

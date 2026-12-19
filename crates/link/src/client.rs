@@ -23,9 +23,9 @@ pub struct Node {
 #[derive(Deserialize, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    pub mode: Mode,
-    #[serde(skip)]
-    low_latency: bool,
+    // Accept v0.1.0 configuration without restoring the retired second connection.
+    #[serde(rename = "mode")]
+    legacy_mode: Option<String>,
     pub nodes: Vec<Node>,
     routes: Vec<Ipv4Net>,
     exclude: Vec<Ipv4Net>,
@@ -42,20 +42,11 @@ pub enum Access {
     #[cfg(feature = "webvpn")]
     Webvpn,
 }
-#[derive(Clone, Copy, Deserialize, Debug, Default, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    #[default]
-    Single,
-    Split,
-}
-
 impl Default for Config {
     fn default() -> Self {
         Self {
             nodes: vec![],
-            mode: Mode::default(),
-            low_latency: false,
+            legacy_mode: None,
             routes: vec!["10.0.0.0/8".parse().unwrap()],
             exclude: vec![],
             ping_interval_secs: 60,
@@ -66,39 +57,18 @@ impl Default for Config {
     }
 }
 impl Config {
-    pub fn enable_low_latency(&mut self) {
-        self.low_latency = true;
-        self.mode = Mode::Split;
+    pub fn used_split(&self) -> bool {
+        self.legacy_mode.as_deref() == Some("split")
     }
-    fn block(&self) -> Block {
-        #[cfg(feature = "bench-netns")]
-        match std::env::var("SZUT_BENCH_BLOCK").as_deref() {
-            Ok("16") => return Block::Small,
-            Ok("32") => return Block::Medium,
-            Ok("64") => return Block::Large,
-            _ => {}
-        }
-        if self.low_latency {
-            Block::Small
-        } else {
-            Block::Large
-        }
-    }
-    pub fn description(&self) -> String {
-        format!(
-            "{} / {:?} / {} KiB",
-            if self.low_latency {
-                "low latency"
-            } else {
-                "standard"
-            },
-            self.mode,
-            self.block().size() / 1024
-        )
-    }
-
     pub fn parse(input: &str) -> Result<Self> {
         let config: Self = toml::from_str(input)?;
+        ensure!(
+            matches!(
+                config.legacy_mode.as_deref(),
+                None | Some("single" | "split")
+            ),
+            "invalid legacy mode"
+        );
         let mut names = std::collections::HashSet::new();
         ensure!(!config.nodes.is_empty(), "add at least one node");
         for node in &config.nodes {
@@ -246,42 +216,19 @@ async fn connect(node: &Node, cookie: &str, block: Block) -> Result<Socket> {
 
 type Socket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
-async fn connect_session(
-    config: &Config,
-    node: &Node,
-    cookie: &str,
-) -> Result<(Socket, Option<Socket>)> {
-    Ok(match config.mode {
-        Mode::Single => (connect(node, cookie, config.block()).await?, None),
-        Mode::Split => {
-            let (tcp, udp) = tokio::try_join!(
-                connect(node, cookie, config.block()),
-                connect(node, cookie, config.block())
-            )?;
-            (tcp, Some(udp))
-        }
-    })
-}
-
-pub async fn probe(config: &Config, node: &Node, cookie: &str) -> Result<()> {
-    let (mut tcp, udp) = connect_session(config, node, cookie).await?;
-    if let Some(mut udp) = udp {
-        tokio::try_join!(tcp.close(None), udp.close(None))?;
-    } else {
-        tcp.close(None).await?;
-    }
+pub async fn probe(node: &Node, cookie: &str) -> Result<()> {
+    let mut ws = connect(node, cookie, Block::Large).await?;
+    ws.close(None).await?;
     Ok(())
 }
 
 pub async fn run(
     config: &Config,
     node: &Node,
-    latest: &tokio::sync::watch::Receiver<String>,
-    retry: &mpsc::Sender<()>,
+    cookie: &str,
     mut stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
-    let cookie = latest.borrow().clone();
-    let (ws, extra) = connect_session(config, node, &cookie).await?;
+    let ws = connect(node, cookie, Block::Large).await?;
     let peer = ws.get_ref().get_ref().peer_addr()?;
     let std::net::IpAddr::V4(peer) = peer.ip() else {
         bail!("IPv4 transport required")
@@ -294,14 +241,8 @@ pub async fn run(
     let mut listener = tcp_listener.context("TCP disabled")?;
     let (mut datagrams, _replies) = udp.context("UDP disabled")?.split();
     let (mut sink, mut packets) = stack.split();
-    if let Some(second) = &extra {
-        ensure!(
-            second.get_ref().get_ref().peer_addr()?.ip() == peer,
-            "node address changed during handshake"
-        );
-    }
     let tun = create_tun(config, peer)?;
-    logging::log(&format!("Tunnel ready ({})", config.description()));
+    logging::log("Tunnel ready");
     let receive = async {
         let mut buf = vec![0; 65535];
         loop {
@@ -323,130 +264,7 @@ pub async fn run(
         }
         Ok::<(), anyhow::Error>(())
     };
-    let (shutdown, stopping) = tokio::sync::watch::channel(false);
-    let session = Session {
-        stopping,
-        recovering: std::sync::atomic::AtomicBool::new(false),
-        config,
-        node,
-        latest,
-        retry,
-        peer,
-        tun: &tun,
-    };
-    let lanes = async {
-        if let Some(second) = extra {
-            let mut no_udp = futures_util::stream::pending();
-            let mut no_tcp = futures_util::stream::pending();
-            tokio::try_join!(
-                session.supervise("TCP", ws, &mut listener, &mut no_udp),
-                session.supervise("UDP", second, &mut no_tcp, &mut datagrams)
-            )?;
-            Ok(())
-        } else {
-            session.serve(ws, &mut listener, &mut datagrams).await
-        }
-    };
-    tokio::pin!(lanes);
-    tokio::select! {
-        _=&mut stop=>{
-            shutdown.send_replace(true);
-            let _=timeout(Duration::from_secs(2),&mut lanes).await;
-            return Ok(());
-        },
-        r=runner.unwrap()=>r?,
-        r=receive=>r?,
-        r=transmit=>r?,
-        r=&mut lanes=>return r,
-    }
-    bail!("TUN stopped")
-}
-
-struct Session<'a> {
-    stopping: tokio::sync::watch::Receiver<bool>,
-    recovering: std::sync::atomic::AtomicBool,
-    config: &'a Config,
-    node: &'a Node,
-    latest: &'a tokio::sync::watch::Receiver<String>,
-    retry: &'a mpsc::Sender<()>,
-    peer: std::net::Ipv4Addr,
-    tun: &'a AsyncFd<File>,
-}
-
-type Accepted = (netstack_smoltcp::TcpStream, SocketAddr, SocketAddr);
-type Datagram = (Vec<u8>, SocketAddr, SocketAddr);
-
-impl Session<'_> {
-    async fn supervise(
-        &self,
-        name: &str,
-        mut ws: Socket,
-        listener: &mut (impl futures_util::Stream<Item = Accepted> + Unpin),
-        datagrams: &mut (impl futures_util::Stream<Item = Datagram> + Unpin),
-    ) -> Result<()> {
-        let mut delay = 1;
-        loop {
-            let start = std::time::Instant::now();
-            let failure = self.serve(ws, listener, datagrams).await;
-            if *self.stopping.borrow() {
-                return Ok(());
-            }
-            // If both sockets fail, release the routes and use the outer backoff.
-            ensure!(
-                !self
-                    .recovering
-                    .swap(true, std::sync::atomic::Ordering::Relaxed),
-                "both transports offline"
-            );
-            if start.elapsed().as_secs() >= 30 {
-                delay = 1;
-            }
-            if let Err(error) = failure {
-                logging::log(&format!("{name} disconnected: {error}"));
-            }
-            let _ = self.retry.try_send(());
-            let reconnect = async {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(delay)).await;
-                    delay = (delay * 2).min(30);
-                    let cookie = self.latest.borrow().clone();
-                    match connect(self.node, &cookie, self.config.block()).await {
-                        Ok(socket) => return socket,
-                        Err(error) => {
-                            logging::log(&format!("{name} retry failed: {error}"));
-                            let _ = self.retry.try_send(());
-                        }
-                    }
-                }
-            };
-            tokio::pin!(reconnect);
-            // Keep draining the failed protocol so the shared stack cannot stall.
-            let mut stop = self.stopping.clone();
-            ws = loop {
-                tokio::select! {
-                    _=stop.changed()=>return Ok(()),
-                    socket=&mut reconnect=>break socket,
-                    Some(_)=listener.next()=>{},
-                    Some(_)=datagrams.next()=>{},
-                }
-            };
-            ensure!(
-                ws.get_ref().get_ref().peer_addr()?.ip() == self.peer,
-                "node address changed, rebuilding routes"
-            );
-            self.recovering
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            logging::log(&format!("{name} reconnected"));
-        }
-    }
-
-    async fn serve(
-        &self,
-        ws: Socket,
-        listener: &mut (impl futures_util::Stream<Item = Accepted> + Unpin),
-        datagrams: &mut (impl futures_util::Stream<Item = Datagram> + Unpin),
-    ) -> Result<()> {
-        let config = self.config;
+    let serve = async {
         let (out, queue) = mpsc::channel(queue_capacity());
         let (tx, mut frames) = mpsc::channel(queue_capacity());
         let mut network = JoinSet::new();
@@ -465,10 +283,10 @@ impl Session<'_> {
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         let mut ping = std::time::Instant::now();
         let mut pending = false;
-        let mut stop = self.stopping.clone();
+
         loop {
             tokio::select! {
-                _=stop.changed()=>{
+                _=&mut stop=>{
                     let _=out.send(Message::Close(None)).await;
                     let _=network.join_next().await;
                     return Ok(());
@@ -494,7 +312,7 @@ impl Session<'_> {
                     let mut rx=register(&mut flows,id);
                     send(&out,TCP,id,dest.to_string().as_bytes()).await?;
                     let writer=out.clone();
-                    let block=config.block();
+                    let block=Block::Large;
                     jobs.spawn(async move{
                         let result=match rx.recv().await{
                             Some((READY,_))=>tcp(stream,block,id,rx,&writer).await,
@@ -519,7 +337,7 @@ impl Session<'_> {
                     if frame.id==0{pending=false;}
                     else if let Some(&(src,dest))=addresses.get(&frame.id){
                         match frame.op{
-                            DATA=>{last_seen.insert(frame.id,std::time::Instant::now());reply_udp(self.tun,dest,src,&frame.data).await?;}
+                            DATA=>{last_seen.insert(frame.id,std::time::Instant::now());reply_udp(&tun,dest,src,&frame.data).await?;}
                             CLOSE=>{addresses.remove(&frame.id);udp_ids.remove(&(src,dest));last_seen.remove(&frame.id);}
                             _=>{}
                         }
@@ -527,7 +345,14 @@ impl Session<'_> {
                 }
             }
         }
+    };
+    tokio::select! {
+        r=runner.unwrap()=>r?,
+        r=receive=>r?,
+        r=transmit=>r?,
+        r=serve=>return r,
     }
+    bail!("TUN stopped")
 }
 
 // The stack's UDP writer silently discards zero-length payloads.
@@ -557,27 +382,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn low_latency_only_applies_to_current_run() {
+    fn migrate_old_connection_modes() {
         let node = "[[nodes]]\nname='test'\naddress='192.0.2.1'";
-        let mut cfg = Config::parse(node).unwrap();
-        assert_eq!(cfg.mode, Mode::Single);
-        assert_eq!(cfg.block(), Block::Large);
-        cfg.enable_low_latency();
-        assert_eq!(cfg.mode, Mode::Split);
-        assert_eq!(cfg.block(), Block::Small);
-        assert!(!Config::parse(node).unwrap().low_latency);
-        assert_eq!(
-            Config::parse(&format!("mode='split'\n{node}"))
-                .unwrap()
-                .mode,
-            Mode::Split
-        );
-        assert_eq!(
-            Config::parse(&format!("mode='single'\n{node}"))
-                .unwrap()
-                .mode,
-            Mode::Single
-        );
+        for mode in ["single", "split"] {
+            let cfg = Config::parse(&format!("mode='{mode}'\n{node}")).unwrap();
+            assert_eq!(cfg.used_split(), mode == "split");
+        }
         assert!(Config::parse(&format!("mode='invalid'\n{node}")).is_err());
     }
 

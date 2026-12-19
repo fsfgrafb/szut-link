@@ -47,20 +47,18 @@ class Desktop(unittest.TestCase):
         self.state.write_text("deleted", encoding="utf8")
         app.reload()
         self.assertEqual(app.name.get(), "first")
-        self.assertFalse(app.low.get())
-        app.low.set(True)
         with (
             patch.object(client, "elevated", side_effect=lambda *args: list(args)),
             patch.object(client.subprocess, "Popen") as start,
         ):
             proc = start.return_value
             proc.stdin = io.StringIO()
-            proc.stdout = ["Tunnel ready (low latency)\n"]
+            proc.stdout = ["Tunnel ready\n"]
             proc.wait.return_value = 0
             app.switch()
-            self.assertIn("--low-latency", start.call_args.args[0])
+            self.assertNotIn("--low-latency", start.call_args.args[0])
             self.assertIn("--exit-on-eof", start.call_args.args[0])
-            self.assertTrue(app.toggle.instate(["disabled"]))
+            self.assertTrue(app.pick.instate(["disabled"]))
             app.switch()
             self.assertTrue(proc.stdin.closed)
             window.after(300, window.quit)

@@ -45,7 +45,16 @@ jobs:
           sudo modprobe tun || test -c /dev/net/tun
           cd usr/local/bin
           sudo timeout 60 bash "$GITHUB_WORKSPACE/tools/netns.sh"
-          sudo SZUT_MODE=split timeout 60 bash "$GITHUB_WORKSPACE/tools/netns.sh"
+      - name: Run the packaged GUI against the packaged client in a private network
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk xvfb xauth
+          sudo timeout 45 unshare -n xvfb-run -a /usr/bin/python3 tools/desktop_smoke.py usr/local/bin
+      - name: Exercise continuous TCP, UDP and HTTP probes
+        run: |
+          cd usr/local/bin
+          sudo env SOAK_SECONDS=5 timeout 30 unshare -n /usr/bin/python3 "$GITHUB_WORKSPACE/tools/soak.py" isolated
+          sudo python3 -c 'import json; s=json.load(open("status.json")); assert s["event"]=="finished" and not s["failures"]'
   echo-smoke:
     runs-on: ubuntu-latest
     steps:

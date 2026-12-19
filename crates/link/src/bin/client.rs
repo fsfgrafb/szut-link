@@ -21,7 +21,6 @@ async fn main() -> anyhow::Result<()> {
     let mut identity = None;
     let mut path = None;
     let mut explicit = None;
-    let mut low_latency = false;
     let mut supervised = false;
     let mut action = String::new();
     while let Some(arg) = args.next() {
@@ -32,12 +31,12 @@ async fn main() -> anyhow::Result<()> {
             #[cfg(feature = "webvpn")]
             "login" | "logout" => action = arg,
             "--exit-on-eof" => supervised = true,
-            "--low-latency" => low_latency = true,
+            "--low-latency" => bail!("--low-latency was removed; start without it"),
             "--node" => explicit = Some(args.next().context("expected node")?),
             "check" | "nodes" | "probe" => action = arg,
             "-h" | "--help" => {
                 println!(
-                    "szut-link [-c client.toml] [--node NAME] [--low-latency] [check|nodes|probe]
+                    "szut-link [-c client.toml] [--node NAME] [check|nodes|probe]
 WebVPN feature: [login|logout] [--login EMAIL_OR_MOBILE]"
                 );
                 return Ok(());
@@ -78,17 +77,17 @@ WebVPN feature: [login|logout] [--login EMAIL_OR_MOBILE]"
             p
         }
     };
-    let mut cfg = client::Config::parse(
+    let cfg = client::Config::parse(
         &fs::read_to_string(&path).with_context(|| path.display().to_string())?,
     )?;
-    if low_latency {
-        cfg.enable_low_latency();
+    if cfg.used_split() {
+        eprintln!("mode = split has been retired; using one WebSocket");
     }
     let previous = fs::read_to_string(&state).ok();
     let node = cfg.select(explicit.as_deref(), previous.as_deref())?;
     if action == "check" || action == "nodes" {
         if action == "check" {
-            println!("{}", cfg.description());
+            println!("Single / 64 KiB");
         }
         for n in &cfg.nodes {
             println!(
@@ -121,12 +120,8 @@ WebVPN feature: [login|logout] [--login EMAIL_OR_MOBILE]"
     let auth = ();
     let cookie = current(&auth)?;
     if action == "probe" {
-        client::probe(&cfg, node, &cookie).await?;
-        println!(
-            "{} protocol handshake OK ({})",
-            node.name,
-            cfg.description()
-        );
+        client::probe(node, &cookie).await?;
+        println!("{} protocol handshake OK", node.name);
         return Ok(());
     }
     logging::init("szut-link");
@@ -167,7 +162,8 @@ WebVPN feature: [login|logout] [--login EMAIL_OR_MOBILE]"
         logging::log(&format!("Connecting to {}", node.name));
         let started = std::time::Instant::now();
         let (shutdown, stop) = tokio::sync::oneshot::channel();
-        let run = client::run(&cfg, node, &latest, &retry, stop);
+        let cookie = latest.borrow().clone();
+        let run = client::run(&cfg, node, &cookie, stop);
         tokio::pin!(run);
         let interrupted = tokio::select! {
             _=tokio::signal::ctrl_c()=>true,

@@ -86,7 +86,6 @@ class App:
         self.closing = False
         self.events = queue.Queue()
         self.name = tk.StringVar()
-        self.low = tk.BooleanVar(value=False)
         self.status = tk.StringVar(value="未连接")
         self.info = tk.StringVar()
         frame = ttk.Frame(root, padding=22)
@@ -105,11 +104,6 @@ class App:
         self.add.grid(row=2, column=1)
         ttk.Label(frame, textvariable=self.info).grid(
             row=3, column=0, sticky="w", pady=6
-        )
-        self.toggle = ttk.Checkbutton(frame, text="低延迟模式", variable=self.low)
-        self.toggle.grid(row=4, column=0, sticky="w", pady=(8, 0))
-        ttk.Label(frame, text="分开传输 TCP 与 UDP，可能增加 CPU 占用。").grid(
-            row=5, column=0, columnspan=2, sticky="w", pady=4
         )
         self.action = ttk.Button(frame, text="连接", command=self.switch)
         self.action.grid(row=6, column=0, columnspan=2, sticky="ew", pady=10)
@@ -207,8 +201,6 @@ class App:
                 pass
             return
         cmd = elevated("-c", str(CONFIG), "--node", self.name.get(), "--exit-on-eof")
-        if self.low.get():
-            cmd.append("--low-latency")
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -225,7 +217,7 @@ class App:
         self.process = proc
         self.status.set("连接中")
         self.action.configure(text="断开")
-        for w in (self.pick, self.add, self.toggle, self.refresh, self.login):
+        for w in (self.pick, self.add, self.refresh, self.login):
             w.configure(state="disabled")
 
         def follow():
@@ -250,7 +242,7 @@ class App:
                 self.process = None
                 self.status.set("未连接" if item == 0 else f"退出码 {item}")
                 self.pick.configure(state="readonly")
-                for w in (self.add, self.toggle, self.refresh, self.login):
+                for w in (self.add, self.refresh, self.login):
                     w.configure(state="normal")
                 self.action.configure(text="连接", state="normal")
                 if self.closing:
@@ -266,10 +258,6 @@ class App:
                     pass
             elif "Disconnected:" in item:
                 self.status.set("重连中")
-            elif " disconnected:" in item:
-                self.status.set("部分连接恢复中")
-            elif " reconnected" in item:
-                self.status.set("已连接")
             self.log.configure(state="normal")
             self.log.insert("end", item)
             self.log.delete("1.0", "end-101lines")
