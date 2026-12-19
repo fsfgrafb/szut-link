@@ -57,7 +57,7 @@ v0.1.1 每个客户端只连当前节点的一条 WebSocket，TCP 读取上限 6
 
 默认接管 10.0.0.0/8。建立 TUN 前从 routes 扣除 exclude、传输入口 IPv4 和主路由表已有的 IPv4 前缀。其余路由绑定非持久 szut0，设备关闭时内核回收路由。保持默认路由、系统 DNS 和 IPv6。Linux 使用 ip monitor 合并网络事件后重算路由，Windows 每 3 秒核对系统路由表。仅更改虚拟接口上的路由。Linux 客户端需要 iproute2、/dev/net/tun 和网络管理权限。
 
-首次启动预置 10.18.47.77，节点名须唯一。上次节点名保存在状态目录的 last-node 中。缺失或已删除时选第一项。显式指定不存在的节点会报错。空配置可通过 GUI 添加节点。GUI 与 sudo CLI 可能使用不同用户的配置目录。
+首次启动预置 10.18.47.77，节点名须唯一。上次节点名保存在状态目录的 last-node 中。缺失或已删除时选第一项。显式指定不存在的节点会报错。空配置可通过 GUI 添加节点。Windows 窗口使用当前用户的配置目录。
 
 ## 认证与运行
 
@@ -67,7 +67,7 @@ v0.1.1 每个客户端只连当前节点的一条 WebSocket，TCP 读取上限 6
 
 ## 构建
 
-在 Debian amd64 的项目根目录运行 `cargo build --workspace --release --locked`，执行 `bash deploy/package.sh` 生成三个独立 deb 和一个完整 tar 包。仅构建节点可用 `cargo build -p szut-link --no-default-features --bin szut-link-server --release --locked`。图形端在当前用户配置目录保存节点，CLI 和节点无需图形依赖。deb 安装至 /usr/bin，tar 包为 /usr/local/bin，避免混装。
+在 Debian amd64 的项目根目录运行 `cargo build --workspace --release --locked`，执行 `bash deploy/package.sh` 生成两个独立 deb 和一个完整 tar 包。仅构建节点可用 `cargo build -p szut-link --no-default-features --bin szut-link-server --release --locked`。CLI 和节点无需图形依赖。deb 安装至 /usr/bin，tar 包为 /usr/local/bin，避免混装。
 
 
 Windows 使用 `cargo build --release --locked -p szut-link`、`cargo build --release --locked --manifest-path gui/Cargo.toml --target-dir target`，执行 `./deploy/windows.ps1` 打包。网络核心和桌面窗口均不需要 Python。
