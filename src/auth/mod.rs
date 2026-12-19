@@ -36,6 +36,22 @@ fn persist(path: &Path, session: &Session) -> Result<()> {
     result
 }
 
+pub async fn refresh_cached(dir: &Path) -> Result<()> {
+    let path = dir.join("webvpn.cookie");
+    if !path.try_exists()? {
+        println!("EXPIRED");
+        return Ok(());
+    }
+    let session = Session::new(Some(&fs::read_to_string(&path)?))?;
+    if session.refresh().await? {
+        persist(&path, &session)?;
+        println!("VALID");
+    } else {
+        println!("EXPIRED");
+    }
+    Ok(())
+}
+
 pub async fn desktop(dir: &Path) -> Result<()> {
     fn ask(label: &str) -> Result<String> {
         println!("PROMPT {}", label.trim());

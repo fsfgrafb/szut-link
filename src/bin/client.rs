@@ -24,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
             #[cfg(feature = "webvpn")]
             "--login" => identity = Some(args.next().context("expected email or mobile")?),
             #[cfg(feature = "webvpn")]
-            "login-ui" | "wechat-ui" | "login" | "logout" => action = arg,
+            "session-ui" | "login-ui" | "wechat-ui" | "login" | "logout" => action = arg,
             #[cfg(feature = "webvpn")]
             "--wechat" => action = "wechat".to_owned(),
             "--exit-on-eof" => supervised = true,
@@ -48,6 +48,7 @@ WebVPN feature: [login [--wechat]|logout] [--login EMAIL_OR_MOBILE]"
     let dir = logging::state_dir("szut-link");
     #[cfg(feature = "webvpn")]
     match action.as_str() {
+        "session-ui" => return auth::refresh_cached(&dir).await,
         "login-ui" => return auth::desktop(&dir).await,
         "wechat-ui" | "wechat" => return auth::scan(&dir, action == "wechat-ui").await,
         "logout" => return auth::logout(&dir),

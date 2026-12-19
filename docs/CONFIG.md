@@ -34,3 +34,26 @@ listen = "0.0.0.0:8898"
 udp_idle_secs = 150
 
 ```
+
+## 图形客户端
+
+以下各节放在顶层，节点仍由 `[[nodes]]` 管理。修改配置文件后重启程序。
+
+```toml
+[ui]
+theme = "system" # light、dark 或 system
+tray = true
+autostart = false
+remember_connection = true
+broadcast = false
+multicast = false
+
+[update]
+enabled = true
+source = "github"
+```
+
+- 第一次启动默认开启转发。开关只控制转发，切换节点保留开关状态。直连无需登录。关闭转发后仍按 `refresh_interval_secs` 续期。
+- 托盘启用时关闭窗口会隐藏，右键托盘选择退出。禁用托盘时关闭即退出。开机自启通过设置页注册，移动程序后需重新开关。
+- 广播和组播需要在文件顶部的 `discovery` 填入实际目标地址。未配置目标时关闭。已有地址但省略开关时沿用原配置。
+- 图形客户端启动时在后台检查 GitHub 稳定版，使用系统 PowerShell 下载并校验发布签名。下次启动前再次校验，更新同目录两个程序和 Wintun。关闭自动更新会暂停安装。检查失败只记日志。

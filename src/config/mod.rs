@@ -135,3 +135,40 @@ fn preserve_existing_config() {
     assert_eq!(server.udp_idle_secs, server_idle());
     assert_eq!(server.listen, default_listener());
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct Options {
+    pub theme: String,
+    pub tray: bool,
+    pub autostart: bool,
+    pub remember_connection: bool,
+    pub broadcast: Option<bool>,
+    pub multicast: Option<bool>,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            theme: "system".into(),
+            tray: true,
+            autostart: false,
+            remember_connection: true,
+            broadcast: None,
+            multicast: None,
+        }
+    }
+}
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct Update {
+    pub enabled: bool,
+    pub source: String,
+}
+impl Default for Update {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            source: "github".into(),
+        }
+    }
+}

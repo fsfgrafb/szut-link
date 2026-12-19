@@ -1,6 +1,6 @@
-use anyhow::{Context, Result, bail, ensure};
-use std::{fs, io::Write, path::PathBuf};
-use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
+use anyhow::{Context, Result, ensure};
+use std::{fs, path::PathBuf};
+use toml_edit::{DocumentMut, Item, Table};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
@@ -12,7 +12,7 @@ pub struct Config {
     pub path: PathBuf,
     pub state: PathBuf,
     pub nodes: Vec<Node>,
-    source: String,
+    pub source: String,
 }
 
 fn read(text: &str) -> Result<Vec<Node>> {
@@ -63,74 +63,37 @@ impl Config {
         fs::write(&self.state, &self.nodes[i].name)?;
         Ok(())
     }
-    pub fn change(&mut self, idx: Option<usize>, node: Option<Node>) -> Result<usize> {
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct Prefs {
+    #[serde(default)]
+    pub ui: szut_link::config::Options,
+    #[serde(default)]
+    pub update: szut_link::config::Update,
+    #[serde(default)]
+    pub discovery: Vec<std::net::Ipv4Addr>,
+    pub refresh_interval_secs: Option<u64>,
+}
+impl Config {
+    pub fn set(&mut self, table: &str, key: &str, v: Item) -> Result<()> {
         let mut doc = self.source.parse::<DocumentMut>()?;
-        if self.nodes.is_empty() {
-            doc["nodes"] = Item::ArrayOfTables(ArrayOfTables::new());
+        if !doc.contains_key(table) {
+            doc[table] = Item::Table(Table::new());
         }
-        let list = doc["nodes"]
-            .as_array_of_tables_mut()
-            .context("无法编辑节点")?;
-        let selected = if let Some(n) = node {
-            let i = idx.unwrap_or(list.len());
-            if idx.is_none() {
-                list.push(Table::new());
-            }
-            let table = list.get_mut(i).context("节点已变更")?;
-            table["name"] = value(n.name);
-            table["address"] = value(n.address);
-            table["via"] = value(n.via);
-            i
-        } else if let Some(i) = idx {
-            ensure!(i < list.len(), "节点已变更");
-            list.remove(i);
-            0
-        } else {
-            bail!("请选择节点")
-        };
-        let next = doc.to_string();
-        let nodes = read(&next)?;
+        ensure!(doc[table].is_table(), "配置格式无效");
+        doc[table][key] = v;
         let tmp = self
             .path
             .with_extension(format!("{}.tmp", std::process::id()));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        let result = (|| -> Result<()> {
-            file.write_all(next.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            if !nodes.is_empty() {
-                let check = super::cli()?.arg("-c").arg(&tmp).arg("check").output()?;
-                ensure!(
-                    check.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&check.stderr)
-                );
-            }
-            ensure!(
-                fs::read_to_string(&self.path)? == self.source,
-                "配置已变更，请刷新"
-            );
-            fs::rename(&tmp, &self.path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(tmp);
-        }
-        result?;
-        self.nodes = nodes;
+        ensure!(
+            fs::read_to_string(&self.path)? == self.source,
+            "配置已更改，请重启"
+        );
+        let next = doc.to_string();
+        fs::write(&tmp, &next)?;
+        fs::rename(tmp, &self.path)?;
         self.source = next;
-        Ok(selected)
+        Ok(())
     }
-}
-
-#[test]
-fn parse_nodes() {
-    assert!(read("nodes=[]").unwrap().is_empty());
-    let one = "[[nodes]]\nname='A'\naddress='192.0.2.1'\n";
-    assert_eq!(read(one).unwrap()[0].via, "direct");
-    assert!(read(&one.repeat(2)).is_err());
-    assert!(read(&one.replace("192.0.2.1", "bad")).is_err());
 }

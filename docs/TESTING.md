@@ -14,8 +14,8 @@
 
 v0.3.1 的 Debian 节点与 CLI 已通过安装升级和隔离网络回归。Windows 已通过微信扫码、会话验证、并发 probe 和 Wintun 经 WebVPN 的 TCP、UDP、Ping、HTTP 内容校验。
 
-- Windows 运行 `dist/windows/szut-link-gui.exe --smoke`，在临时配置中验证新增、修改、重复拒绝、删除与保留其他配置。额外测试模拟二维码的绘制与释放。
-- Windows 管理员运行下方完整测试，覆盖登录取消、节点检测、实时流量、重连与退出清理。
+- Windows 运行 `dist/windows/szut-link-gui.exe --smoke`，验证 Slint 窗口和二维码图像初始化。
+- Windows 管理员运行下方完整测试，覆盖回环握手、窗口启动隧道、流量报告与退出清理。
 - Python 仅用于开发和长测工具。应用安装和运行均不依赖 Python。
 
 ### UDP 往返延迟

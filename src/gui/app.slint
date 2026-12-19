@@ -1,0 +1,165 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+export struct Peer { label: string, latency: int }
+component Btn inherits Rectangle {
+    in property<string> label;
+    in property<color> ink: #526987;
+    in property<color> fill: transparent;
+    callback hit;
+    border-radius: 10px;
+    background: touch.pressed ? #477ed044 : touch.has-hover ? #5999fa22 : fill;
+    Text { text: root.label; color: root.ink; font-size: 14px; font-weight: 550; horizontal-alignment:center; vertical-alignment:center; overflow:elide; }
+    touch := TouchArea { mouse-cursor:pointer; clicked => { root.hit(); } }
+}
+component NodeRow inherits Rectangle {
+    in property<Peer> peer;
+    in property<color> ink;
+    in property<bool> active;
+    callback hit;
+    border-radius: 12px;
+    background: touch.has-hover || active ? #408cff1c : transparent;
+    Text { x:16px; width: 62%; text: (root.active ? "✓   " : "") + root.peer.label; color:root.ink; font-weight:600; font-size:15px; overflow:elide; vertical-alignment:center; }
+    Text { x:parent.width * 0.64;width:30%;horizontal-alignment:right;vertical-alignment:center;
+        text: root.peer.latency == -3 ? "—" : root.peer.latency == -2 ? "超时" : root.peer.latency < 0 ? "…" : root.peer.latency + " ms";
+        color: root.peer.latency == -3 || root.peer.latency == -1 ? #8294aa : root.peer.latency < 0 || root.peer.latency >= 200 ? #ee5866 : root.peer.latency >= 100 ? #f68537 : root.peer.latency >= 50 ? #ca9416 : #0ab08a;
+    }
+    touch := TouchArea { mouse-cursor:pointer;clicked => {root.hit();} }
+}
+export component Desktop inherits Window {
+    no-frame:true;title:"szut-link"; width:420px;height:620px;
+    in-out property<bool> dark;
+    in-out property<int> page;
+    in-out property<int> tab;
+    in-out property<bool> login;
+    in-out property<bool> expanded;
+    in-out property<bool> connected;
+    in-out property<bool> enabled-now;
+    in-out property<int> theme:2;
+    in-out property<[bool]> flags;
+    in-out property<[Peer]> peers;
+    in-out property<Peer> current;
+    in-out property<string> status;
+    in-out property<string> notice;
+    in-out property<string> logs;
+    in-out property<string> rates;
+    in-out property<string> account;
+    in-out property<string> answer;
+    in-out property<string> prompt;
+    in-out property<bool> secret;
+    in-out property<image> qr;
+    in-out property<image> chart;
+    in-out property<[string]> metrics;
+    callback action(string,int);
+    property<color> ink: dark ? #e7f0ff : #152d4d;
+    property<color> panel: dark ? #1e2c41 : #ffffff;
+    property<color> soft: dark ? #283a54 : #eaf2ff;
+    property<color> accent: dark ? #83baff : #1866e9;
+    property<color> muted: dark ? #a1b6d1 : #637994;
+    property<color> line: dark ? #334761 : #dee8f4;
+    background: @linear-gradient(165deg, soft 0%,panel 56%);
+    Text { x:26px;y:16px;height:30px;text:"szut-link";font-size:21px;font-weight:750;color:root.ink; }
+    Text { x:143px;y:17px;width:161px;height:30px;horizontal-alignment:right;vertical-alignment:center;text:root.status;color:root.connected ? #0ab08a : root.muted;font-size:13px;overflow:elide; }
+    TouchArea {x:0;y:0;width:310px;height:50px;pointer-event(e)=>{if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {root.action("drag",0);}}}
+    Btn {x:316px;y:9px;width:44px;height:36px;label:"─";ink:root.muted;hit=>{root.action("min",0);}}
+    Btn {x:362px;y:9px;width:44px;height:36px;label:"×";ink:root.muted;hit=>{root.action("close",0);}}
+    if page == 0 && !login : Rectangle {
+        x:26px;y:64px;width:368px;height:438px;
+        Rectangle { y:0;width:100%;height:54px;background:root.panel;border-radius:14px;border-width:1px;border-color:root.line;
+            NodeRow {x:0;width:330px;height:100%;peer:root.current;ink:root.ink;hit=>{root.action("expand",0);}}
+            Btn {x:328px;width:38px;height:100%;label:root.expanded ? "▲" : "▼";ink:root.muted;hit=>{root.action("expand",0);}}
+        }
+        if !root.expanded : Rectangle {
+            x:109px;y:88px;width:150px;height:150px;border-radius:75px;
+            background:root.enabled-now ? #3988ff18 : root.soft;border-width:1px;border-color:root.line;
+            Rectangle { x:11px;y:11px;width:128px;height:128px;border-radius:64px;
+                background: root.enabled-now ? @linear-gradient(145deg,#45a8ff,#1856de) : root.panel;
+                drop-shadow-blur:18px;drop-shadow-offset-y:5px;drop-shadow-color:#1959ab30;
+                Path { x:39px;y:37px;width:50px;height:52px;stroke:root.enabled-now ? white : root.muted;stroke-width:4px;stroke-line-cap:round;commands:"M25 1 V24 M12 7 A23 23 0 1 0 38 7"; }
+                TouchArea { mouse-cursor:pointer;clicked=>{root.action("power",0);} }
+            }
+        }
+        if root.expanded : Rectangle {
+            y:62px;height:204px;width:100%;background:root.panel;border-radius:14px;border-width:1px;border-color:root.line;drop-shadow-blur:14px;drop-shadow-color:#2449811a;
+            ScrollView {x:7px;y:6px;width:354px;height:192px;
+                VerticalLayout {for peer[i] in root.peers: NodeRow {height:48px;peer:peer;active:peer.label==root.current.label;ink:root.ink;hit=>{root.action("node",i);}}}
+            }
+        }
+        Rectangle { y:278px;width:100%;height:126px;border-radius:16px;border-width:1px;border-color:root.line;background:root.panel;
+            Text {x:14px;y:10px;text:"实时速率";font-size:13px;color:root.ink;font-weight:600;}
+            Text {x:90px;y:10px;width:260px;text:root.rates;color:root.accent;font-size:12px;horizontal-alignment:right;}
+            for i in 3: Rectangle {x:14px;y:48px + i * 30px;width:340px;height:1px;background:root.line;}
+            Image {x:14px;y:36px;width:340px;height:78px;source:root.chart;image-fit:fill;}
+        }
+        for name[i] in ["连接时长","连接数","上行流量","下行流量"]: Rectangle {
+            x:i * 92px;y:420px;width:92px;height:46px;
+            Text {y:0;text:name;color:root.muted;font-size:12px;horizontal-alignment:center;height:18px;}
+            Text {y:22px;text:root.metrics[i];color:root.ink;font-weight:600;font-size:13px;horizontal-alignment:center;}
+        }
+    }
+    if page == 0 && login : Rectangle {
+        x:28px;y:90px;width:364px;height:390px;
+        Rectangle {y:0;height:50px;width:100%;background:root.soft;border-radius:14px;
+            for name[i] in ["扫码登录","手机登录","邮箱登录"]: Btn {x:5px + i*118px;y:5px;width:118px;height:40px;label:name;fill:root.tab==i ? root.panel : transparent;ink:root.tab==i ? root.accent : root.muted;hit=>{root.action("tab",i);}}
+        }
+        if root.tab==0 : Rectangle {
+            y:92px;x:60px;width:244px;height:244px;background:white;border-radius:16px;
+            Image {x:10px;y:10px;width:224px;height:224px;source:root.qr;image-rendering:pixelated;}
+        }
+        if root.tab==0 : Btn {y:346px;height:42px;width:100%;label:"微信扫码  ·  刷新二维码";ink:root.accent;hit=>{root.action("tab",0);}}
+        if root.tab!=0 : Rectangle {x:32px;y:110px;width:300px;height:225px;
+            LineEdit {y:0;width:100%;height:48px;text<=>root.account;placeholder-text:root.tab==1 ? "手机号" : "邮箱地址";}
+            LineEdit {x:0;y:66px;width:184px;height:48px;text<=>root.answer;input-type:root.secret ? password : text;placeholder-text:root.prompt;accepted=>{root.action("submit",0);}}
+            Btn {x:190px;y:66px;width:110px;height:48px;label:"获取验证码";ink:root.accent;fill:root.soft;hit=>{root.action("code",0);}}
+            Btn {y:142px;height:48px;width:100%;label:root.secret ? "继续" : "登录";fill:#206aec;ink:white;hit=>{root.action("submit",0);}}
+        }
+    }
+    if page==1 : Rectangle {x:22px;y:62px;width:376px;height:450px;background:root.panel;border-radius:16px;border-width:1px;border-color:root.line;
+        Text {x:15px;y:16px;text:"连接日志";color:root.ink;font-weight:650;}
+        Btn {x:272px;y:7px;width:92px;height:34px;label:"复制全部";ink:root.accent;fill:root.soft;hit=>{root.action("copy",0);}}
+        ScrollView {x:13px;y:52px;width:350px;height:386px;
+            Text {width:330px;text:root.logs;wrap:word-wrap;font-size:13px;color:root.ink;}
+        }
+    }
+    if page==2 : Rectangle {x:24px;y:58px;width:372px;height:470px;
+        Text {x:0;y:14px;text:"主题";color:root.ink;}
+        Rectangle {x:213px;y:0;width:159px;height:44px;border-radius:12px;background:root.soft;
+            for sym[i] in ["light","dark","system"]: Rectangle {
+                x:4px + i*50px;y:4px;width:50px;height:36px;
+                property<color> tint: root.theme==i ? root.accent : root.muted;
+                background:root.theme==i ? root.panel : transparent;border-radius:9px;
+                if i==0: Path {x:16px;y:9px;width:18px;height:18px;stroke:parent.tint;stroke-width:1.6px;stroke-line-cap:round;commands:"M12 1 V3 M12 21 V23 M1 12 H3 M21 12 H23 M4 4 L6 6 M18 18 L20 20 M20 4 L18 6 M6 18 L4 20 M18 12 A6 6 0 1 1 6 12 A6 6 0 1 1 18 12";}
+                if i==1: Path {x:16px;y:9px;width:18px;height:18px;stroke:parent.tint;stroke-width:1.6px;commands:"M10 2 A10 10 0 1 0 22 14 A10 10 0 0 1 10 2 Z";}
+                if i==2: Path {x:15px;y:10px;width:20px;height:16px;stroke:parent.tint;stroke-width:1.6px;commands:"M1 1 H23 V16 H1 Z M12 16 V21 M6 21 H18";}
+                TouchArea {mouse-cursor:pointer;clicked=>{root.action("theme",i);}}
+            }
+        }
+        for label[i] in ["开机自启","显示托盘图标","自动更新","记忆上次连接状态","UDP 广播","UDP 组播"]:Rectangle {
+            y:62px + i*51px + (i>=4 ? 12px : 0px);width:100%;height:47px;background:root.panel;border-width:1px;border-color:root.line;border-radius:12px;
+            Text {x:14px;text:label;color:root.ink;vertical-alignment:center;}
+            Rectangle {x:316px;y:12px;width:40px;height:23px;border-radius:12px;background:root.flags[i] ? #246dee : #a9b9ce;
+                Rectangle {x:root.flags[i] ? 20px : 3px;y:3px;width:17px;height:17px;border-radius:9px;background:white;animate x {duration:120ms;}}
+            }
+            TouchArea {mouse-cursor:pointer;clicked=>{root.action("flag",i);}}
+        }
+        Btn {y:394px;width:100%;height:34px;label:"关于 szut-link    ›";ink:root.muted;hit=>{root.action("about",0);}}
+        Btn {y:430px;width:100%;height:36px;label:"退出登录";ink:root.accent;hit=>{root.action("logout",0);}}
+    }
+    Text {x:12px;y:532px;width:396px;height:24px;horizontal-alignment:center;text:root.notice;color:root.muted;font-size:12px;overflow:elide;}
+    Rectangle {y:560px;height:60px;width:100%;background:root.panel;border-width:1px;border-color:root.line;
+        for name[i] in ["首页","日志","设置"]:Btn {x:12px + i*134px;y:9px;width:128px;height:42px;label:name;ink:i==root.page ? root.accent : root.muted;fill:i==root.page ? root.soft : transparent;hit=>{root.page=i;}}
+    }
+}
+export component QuickMenu inherits Window {
+    title: "szut-link · 快捷菜单";no-frame:true;always-on-top:true;
+    width:216px;height:302px;background:transparent;
+    in property<bool> dark;
+    in property<bool> enabled-now;
+    in property<string> state;
+    callback select(int);
+    Rectangle {border-radius:15px;background:root.dark ? #1c2b41 : #ffffff;border-width:1px;border-color:root.dark ? #344963 : #dce6f3;
+        Text {x:16px;y:13px;text:"szut-link";font-size:15px;font-weight:700;color:root.dark ? #dceaff : #182d48;}
+        Text {x:100px;y:13px;width:100px;horizontal-alignment:right;text:root.state;color:root.dark ? #80b2fa : #2169dd;font-size:12px;overflow:elide;}
+        for title[i] in ["显示主窗口",root.enabled-now ? "关闭转发" : "开启转发","切换节点    ›","日志","设置","退出"]: Btn {
+            x:9px;y:44px + i*41px;width:198px;height:39px;label:title;ink:i==5 ? #f35b67 : root.dark ? #dfeaff : #183354;hit=>{root.select(i+1);}
+        }
+    }
+}

@@ -33,6 +33,8 @@ pub struct Config {
     routes: Vec<Ipv4Net>,
     exclude: Vec<Ipv4Net>,
     discovery: Vec<Ipv4Addr>,
+    pub ui: crate::config::Options,
+    pub update: crate::config::Update,
     icmp: bool,
     pub ping_interval_secs: u64,
     pub pong_timeout_secs: u64,
@@ -55,6 +57,8 @@ impl Default for Config {
             routes: vec!["10.0.0.0/8".parse().unwrap()],
             exclude: vec![],
             discovery: vec![],
+            ui: Default::default(),
+            update: Default::default(),
             icmp: true,
             ping_interval_secs: 60,
             pong_timeout_secs: 60,
@@ -68,7 +72,14 @@ impl Config {
         self.legacy_mode.as_deref() == Some("split")
     }
     pub fn parse(input: &str) -> Result<Self> {
-        let config: Self = toml::from_str(input)?;
+        let mut config: Self = toml::from_str(input)?;
+        config.discovery.retain(|ip| {
+            if ip.is_multicast() {
+                config.ui.multicast.unwrap_or(true)
+            } else {
+                config.ui.broadcast.unwrap_or(true)
+            }
+        });
         ensure!(
             matches!(
                 config.legacy_mode.as_deref(),
@@ -419,7 +430,7 @@ pub async fn run(
                 _=timer.tick()=>{
                     if monitor.0 && report.elapsed().as_millis()>=900{
                         let elapsed=report.elapsed().as_secs_f64();
-                        println!("STATS {} {} {}",(up.replace(0) as f64/elapsed) as u64,(down.replace(0) as f64/elapsed) as u64,rtt);
+                        let sent=up.replace(0);let received=down.replace(0);println!("STATS {} {} {} {} {} {}",(sent as f64/elapsed) as u64,(received as f64/elapsed) as u64,rtt,flows.len()+udp_ids.len(),sent,received);
                         report=std::time::Instant::now();
                     }
                     if pending && ping.elapsed().as_secs()>=config.pong_timeout_secs {bail!("Pong timeout");}
@@ -606,5 +617,26 @@ mod tests {
             let address: std::net::Ipv4Addr = address.parse().unwrap();
             assert_eq!(routes.iter().any(|net| net.contains(&address)), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::Config;
+    #[test]
+    fn switches_only_enable_configured_destinations() {
+        let input = r#"discovery = ["10.0.1.255","239.1.1.1"]
+[[nodes]]
+name="test"
+address="127.0.0.1"
+[ui]
+multicast=false
+theme="dark"
+[update]
+enabled=false"#;
+        let cfg = Config::parse(input).unwrap();
+        assert_eq!(cfg.discovery.len(), 1);
+        assert!(!cfg.discovery[0].is_multicast());
+        assert!(!cfg.update.enabled);
     }
 }
