@@ -37,7 +37,7 @@ Ctrl+C 退出。自 v0.1.1 起统一使用一条 WebSocket，删除启动参数 
 
 升级节点后支持 IPv4 Ping。节点需允许当前服务用户使用 Linux ping socket。局域网发现默认关闭，可在首个 `[[nodes]]` 前填写 `discovery = ["10.23.46.255", "239.23.45.67"]`，按实际子网广播地址和游戏组播地址替换。支持主动查询和单播回复，不能代替完整二层局域网。
 
-[架构与构建](DESIGN.md) · [测试](TESTING.md) · [实测](NOTES.md)
+[架构与构建](docs/DESIGN.md) · [测试](docs/TESTING.md) · [实测](docs/NOTES.md)
 
 ## 发布
 

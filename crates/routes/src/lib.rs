@@ -40,7 +40,7 @@ mod tests {
 
     #[test]
     fn exclusions_win() {
-        let r = Routes::parse(include_str!("../../../routes.example.toml")).unwrap();
+        let r = Routes::parse(include_str!("../../../examples/routes.toml")).unwrap();
         assert!(r.matches([10, 18, 47, 77].into()));
         assert!(!r.matches([10, 1, 0, 1].into()));
         assert!(
