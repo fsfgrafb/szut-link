@@ -198,7 +198,7 @@ def session(state, stack, log):
 
 
 def main():
-    if os.stat("/proc/self/ns/net").st_ino == os.stat("/proc/1/ns/net").st_ino:
+    if [name for _, name in socket.if_nameindex()] != ["lo"]:
         raise RuntimeError("run in an isolated network namespace")
     os.umask(0o077)
     os.environ["XDG_STATE_HOME"] = str(Path.cwd() / "state")
