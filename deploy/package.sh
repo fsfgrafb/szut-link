@@ -24,6 +24,7 @@ for name in szut-link szut-link-server szut-link-gui; do
     root="$stage/$name"
     install -d "$root/DEBIAN"
     install -Dm755 "$stage/usr/local/bin/$name" "$root/usr/bin/$name"
+    section="Section: net"
     arch=amd64
     deps='libc6 (>= 2.36)'
     case "$name" in
@@ -38,7 +39,8 @@ for name in szut-link szut-link-server szut-link-gui; do
             sed -i 's|/usr/local/bin/|/usr/bin/|' "$root/lib/systemd/system/$name.service"
             ;;
         szut-link-gui)
-            deps="szut-link (= $version), python3 (>= 3.11), python3-tk, pkexec, x-terminal-emulator"
+            deps="szut-link (= $version), python3 (>= 3.11), python3-tk, pkexec"
+            section="Suggests: python3-pyqt6.qtwebengine"
             arch=all
             install -Dm644 deploy/szut-link.desktop "$root/usr/share/applications/szut-link.desktop"
             ;;
@@ -49,6 +51,7 @@ Version: $version
 Architecture: $arch
 Maintainer: szut-link contributors <noreply@localhost>
 Depends: $deps
+$section
 Description: $name for IPv4 TCP and UDP forwarding over WebSocket
 CONTROL
     dpkg-deb --root-owner-group --build "$root" "$out/${name}_${version}_${arch}.deb"

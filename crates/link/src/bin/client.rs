@@ -1,12 +1,6 @@
-#[cfg(all(target_os = "linux", feature = "webvpn"))]
+#[cfg(feature = "webvpn")]
 #[path = "client/auth.rs"]
 mod auth;
-#[cfg(not(target_os = "linux"))]
-fn main() {
-    eprintln!("szut-link currently requires Linux TUN");
-    std::process::exit(1);
-}
-#[cfg(target_os = "linux")]
 // Keep the multi-thread runtime: the CLI future and the worker run separately.
 // The CPU matrix varies the worker count via TOKIO_WORKER_THREADS.
 #[cfg_attr(feature = "bench-netns", tokio::main)]
@@ -15,6 +9,7 @@ async fn main() -> anyhow::Result<()> {
     use anyhow::{Context, bail};
     use std::{fs, path::PathBuf, time::Duration};
     use szut_link::{client, logging};
+    #[cfg(unix)]
     use tokio::signal::unix::{SignalKind, signal};
     let mut args = std::env::args().skip(1);
     #[cfg(feature = "webvpn")]
@@ -29,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
             #[cfg(feature = "webvpn")]
             "--login" => identity = Some(args.next().context("expected email or mobile")?),
             #[cfg(feature = "webvpn")]
-            "login" | "logout" => action = arg,
+            "login-ui" | "login-ticket" | "login" | "logout" => action = arg,
             "--exit-on-eof" => supervised = true,
             "--low-latency" => bail!("--low-latency was removed; start without it"),
             "--node" => explicit = Some(args.next().context("expected node")?),
@@ -51,6 +46,7 @@ WebVPN feature: [login|logout] [--login EMAIL_OR_MOBILE]"
     let dir = logging::state_dir("szut-link");
     #[cfg(feature = "webvpn")]
     match action.as_str() {
+        "login-ui" | "login-ticket" => return auth::desktop(&dir, action == "login-ticket").await,
         "logout" => return auth::logout(&dir),
         "login" => {
             auth::Auth::open(&dir, identity, true).await?;
@@ -66,7 +62,12 @@ WebVPN feature: [login|logout] [--login EMAIL_OR_MOBILE]"
             let base = std::env::var_os("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
-                    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+                    PathBuf::from(
+                        std::env::var_os("HOME")
+                            .or_else(|| std::env::var_os("USERPROFILE"))
+                            .unwrap_or_default(),
+                    )
+                    .join(".config")
                 });
             let folder = base.join("szut-link");
             fs::create_dir_all(&folder)?;
@@ -120,12 +121,20 @@ WebVPN feature: [login|logout] [--login EMAIL_OR_MOBILE]"
     let auth = ();
     let cookie = current(&auth)?;
     if action == "probe" {
-        client::probe(node, &cookie).await?;
-        println!("{} protocol handshake OK", node.name);
+        let rtt = client::probe(node, &cookie).await?;
+        println!(
+            "{} protocol handshake OK · RTT {:.2} ms",
+            node.name,
+            rtt.as_secs_f64() * 1000.0
+        );
         return Ok(());
     }
     logging::init("szut-link");
+    let mut cfg_run = client::Monitor::new(supervised);
+    #[cfg(unix)]
     let mut term = signal(SignalKind::terminate())?;
+    #[cfg(windows)]
+    let mut term = tokio::signal::windows::ctrl_break()?;
     // The GUI owns the write end. Even an unexpected GUI exit closes the pipe.
     let supervisor = async {
         if !supervised {
@@ -163,7 +172,7 @@ WebVPN feature: [login|logout] [--login EMAIL_OR_MOBILE]"
         let started = std::time::Instant::now();
         let (shutdown, stop) = tokio::sync::oneshot::channel();
         let cookie = latest.borrow().clone();
-        let run = client::run(&cfg, node, &cookie, stop);
+        let run = client::run(&cfg, node, &cookie, stop, &mut cfg_run);
         tokio::pin!(run);
         let interrupted = tokio::select! {
             _=tokio::signal::ctrl_c()=>true,

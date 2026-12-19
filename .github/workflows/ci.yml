@@ -68,9 +68,24 @@ jobs:
           trap 'kill "$!"' EXIT
           sleep 1
           python tools/t0/stress.py --levels 1 16 64 --rounds 20
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo build -p szut-link --locked --release
+      - run: ./deploy/windows.ps1
+      - run: python gui/test_client.py
+      - run: python tools/windows_smoke.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: szut-link-windows-amd64
+          path: dist/szut-link-windows-amd64.zip
   release:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    needs: [check, desktop, linux-tun, echo-smoke]
+    needs: [check, desktop, linux-tun, echo-smoke, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -85,6 +100,10 @@ jobs:
         with:
           name: szut-link-linux-amd64
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: szut-link-windows-amd64
+          path: dist
       - name: Publish verified binaries once per version
         env:
           GH_TOKEN: ${{ github.token }}
@@ -98,7 +117,8 @@ jobs:
             exit 0
           fi
           cd dist
+          sha256sum szut-link-windows-amd64.zip >> SHA256SUMS
           sha256sum -c SHA256SUMS
           gh release create "$tag" --target "$GITHUB_SHA" --title "szut-link $tag" --generate-notes \
             "szut-link_${version}_amd64.deb" "szut-link-server_${version}_amd64.deb" \
-            "szut-link-gui_${version}_all.deb" szut-link-linux-amd64.tar.gz SHA256SUMS
+            "szut-link-gui_${version}_all.deb" szut-link-linux-amd64.tar.gz szut-link-windows-amd64.zip SHA256SUMS

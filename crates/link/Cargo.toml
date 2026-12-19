@@ -1,6 +1,6 @@
 [package]
 name="szut-link"
-version="0.1.1"
+version="0.2.0"
 edition="2024"
 
 [features]
@@ -17,7 +17,7 @@ regex={version="1",optional=true}
 aes={version="0.8",optional=true}
 rustls={version="0.23",default-features=false,features=["ring","std","tls12"],optional=true}
 szut-config={path="../config"}
-tokio={version="1",features=["rt-multi-thread","macros","net","time","sync","signal","io-util"]}
+tokio={version="1",features=["rt-multi-thread","macros","net","time","sync","signal","io-util","process"]}
 tokio-tungstenite="0.30"
 futures-util={version="0.3",features=["sink"]}
 anyhow="1"
@@ -26,10 +26,14 @@ serde={version="1",features=["derive"]}
 toml="0.9"
 ipnet={version="2",features=["serde"],optional=true}
 
-[target.'cfg(target_os="linux")'.dependencies]
+socket2="0.6"
 etherparse={version="0.16",optional=true}
 libc={version="0.2",optional=true}
 netstack-smoltcp={version="0.2.5",optional=true}
+
+[target.'cfg(windows)'.dependencies]
+wintun="0.5"
+windows-sys={version="0.61",features=["Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_Networking_WinSock"]}
 
 [[bin]]
 name="szut-link"

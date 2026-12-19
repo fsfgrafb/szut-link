@@ -2,7 +2,6 @@ use anyhow::{Context, Result, ensure};
 use std::{
     fs,
     io::{IsTerminal, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -17,11 +16,13 @@ pub struct Auth {
 fn persist(path: &Path, session: &Session) -> Result<()> {
     fs::create_dir_all(path.parent().context("missing state directory")?)?;
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.write(true).create_new(true).open(&temp)?;
     let save = || -> Result<()> {
         (&file).write_all(session.cookie()?.as_bytes())?;
         file.sync_all()?;
@@ -33,6 +34,32 @@ fn persist(path: &Path, session: &Session) -> Result<()> {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+pub async fn desktop(dir: &Path, ticket: bool) -> Result<()> {
+    fn ask(label: &str) -> Result<String> {
+        println!("PROMPT {}", label.trim());
+        std::io::stdout().flush()?;
+        let mut value = String::new();
+        ensure!(
+            std::io::stdin().read_line(&mut value)? > 0,
+            "login cancelled"
+        );
+        Ok(value.trim_end_matches(['\r', '\n']).to_owned())
+    }
+    let session = if ticket {
+        let mut header = String::new();
+        std::io::stdin().read_line(&mut header)?;
+        let s = Session::new(Some(header.trim()))?;
+        ensure!(s.valid().await?, "login not complete");
+        s
+    } else {
+        let identity = ask("Email or mobile")?;
+        let s = Session::new(None)?;
+        s.authenticate(&identity, ask).await?;
+        s
+    };
+    persist(&dir.join("webvpn.cookie"), &session)
 }
 
 impl Auth {

@@ -33,6 +33,18 @@ class Desktop(unittest.TestCase):
             client.append_node("test", "bad", "direct")
         self.assertEqual(self.config.read_bytes(), before)
 
+    def test_preserve_and_conflict(self):
+        client.append_node("first", "10.0.0.1", "direct")
+        client.append_node("second", "10.0.0.2", "direct")
+        old = client.read_nodes()
+        client.change_node("first", ("renamed", "10.0.0.3", "webvpn"), old)
+        with self.assertRaises(ValueError):
+            client.change_node("first", None, old)
+        self.assertEqual(list(client.read_nodes()), ["renamed", "second"])
+        client.change_node("second", None)
+        client.change_node("renamed", None)
+        self.assertEqual(client.read_nodes(), {})
+
     def test_window(self):
         window = client.tk.Tk()
         window.withdraw()

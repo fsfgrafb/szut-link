@@ -47,18 +47,24 @@ v0.1.1 每个客户端只连当前节点的一条 WebSocket，TCP 读取上限 6
 - 连接中断时释放旧流和 TUN，重试从 1 秒开始倍增至 30 秒。应用需要重新建立原 TCP 连接。客户端默认每 60 秒发送 Ping，等待 Pong 上限 60 秒。
 - 旧配置中 `mode="split"` 会提示已停用并改用单连接。普通游戏和网页实测见 [NOTES.md](NOTES.md)。
 
+## 诊断与发现
+
+- GUI 每秒读取一次 TUN IP 字节增量，WebSocket Ping 间隔上限 5 秒。RTT 表示当前 WebSocket 对端响应时间，经过代理时可能由网关回复。节点检测先验证应用握手再计时。
+- ICMP 仅处理未分片的 IPv4 Echo。节点通过 Linux 数据报 Ping 套接字发出请求，收到匹配的回显后，客户端还原标识、序号和负载。TTL 是重建值，不支持 traceroute。
+- discovery 中的 IPv4 地址加入路由候选。节点发送 UDP 定向广播或单跳组播并返回单播响应的真实 IP 和端口。未订阅被动公告，不转发全网广播。应用强制绑定物理网卡时流量可能不经过 TUN。
+
 ## 路由与状态
 
-默认接管 10.0.0.0/8。建立 TUN 前从 routes 扣除 exclude、传输入口 IPv4 和主路由表已有的 IPv4 前缀。其余路由绑定非持久 szut0，设备关闭时内核回收路由。保持默认路由、系统 DNS 和 IPv6。未动态监听物理网络变化。客户端需要 iproute2、/dev/net/tun 和网络管理权限。
+默认接管 10.0.0.0/8。建立 TUN 前从 routes 扣除 exclude、传输入口 IPv4 和主路由表已有的 IPv4 前缀。其余路由绑定非持久 szut0，设备关闭时内核回收路由。保持默认路由、系统 DNS 和 IPv6。Linux 使用 ip monitor 合并网络事件后重算路由，Windows 每 3 秒核对系统路由表。仅更改虚拟接口上的路由。Linux 客户端需要 iproute2、/dev/net/tun 和网络管理权限。
 
 首次启动预置 10.18.47.77，节点名须唯一。上次节点名保存在状态目录的 last-node 中。缺失或已删除时选第一项。显式指定不存在的节点会报错。空配置可通过 GUI 添加节点。GUI 与 sudo CLI 可能使用不同用户的配置目录。
 
 ## 认证与运行
 
-直连节点不需要 WebVPN。WebVPN 使用邮箱或手机验证码，学校要求改密时由用户交互完成。登录会话默认每 600 秒续期，重连读取更新后的票据。非交互模式会话失效时需在终端重新登录。窗口通过 pkexec 启动网络进程，登录通过终端进行。
+直连节点不需要 WebVPN。WebVPN 使用邮箱或手机验证码，学校要求改密时由用户交互完成。登录会话默认每 600 秒续期，重连读取更新后的票据。非交互模式会话失效时需在终端重新登录。窗口通过 pkexec 启动网络进程，GUI 使用子进程管道交互输入验证码和密码，微信登录使用临时 Qt 浏览器打开校方 CAS 页面，验证成功才保存 WebVPN 会话。
 
 服务端无参数时读取 /etc/szut-link/server.toml，缺省使用内置配置。systemd 以 DynamicUser 运行，Restart=on-failure，安装后需显式启用。日志独立于终端，时间精确到毫秒。单文件达到 16 MiB 或跨日时轮换，归档保存 7 天，总量上限约 128 MiB。终端支持 NO_COLOR。
 
 ## 构建
 
-在 Debian amd64 的项目根目录运行 `cargo build --workspace --release --locked`，执行 `bash deploy/package.sh` 生成三个独立 deb 和一个完整 tar 包。仅构建节点可用 `cargo build -p szut-link --no-default-features --bin szut-link-server --release --locked`。图形端在当前用户配置目录保存节点，网络 CLI 经 pkexec 提权，登录和续期使用提权用户缓存。桌面程序使用 Python 3.11+、Tk、pkexec 及 x-terminal-emulator。CLI 和节点无需图形依赖。deb 安装至 /usr/bin，tar 包为 /usr/local/bin，避免混装。
+在 Debian amd64 的项目根目录运行 `cargo build --workspace --release --locked`，执行 `bash deploy/package.sh` 生成三个独立 deb 和一个完整 tar 包。仅构建节点可用 `cargo build -p szut-link --no-default-features --bin szut-link-server --release --locked`。图形端在当前用户配置目录保存节点，网络 CLI 经 pkexec 提权，登录和续期使用提权用户缓存。桌面程序使用 Python 3.11+、Tk 和 pkexec。CLI 和节点无需图形依赖。deb 安装至 /usr/bin，tar 包为 /usr/local/bin，避免混装。

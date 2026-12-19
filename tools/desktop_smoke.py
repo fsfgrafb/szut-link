@@ -38,6 +38,11 @@ def test(bindir):
         else:
             raise AssertionError("duplicate accepted")
         assert list(gui["read_nodes"]()) == ["local"]
+        gui["change_node"]("local", ("renamed", "127.0.0.1", "direct"))
+        assert list(gui["read_nodes"]()) == ["renamed"]
+        gui["change_node"]("renamed", None)
+        assert gui["read_nodes"]() == {}
+        gui["append_node"]("local", "127.0.0.1", "direct")
         app.reload()
         assert app.name.get() == "local"
         with subprocess.Popen(
@@ -45,8 +50,20 @@ def test(bindir):
         ) as server:
             try:
                 time.sleep(0.3)
+                app.measure.invoke()
+                wait_for(root, lambda: not app.busy)
+                assert "RTT" in app.metrics.get() and "ms" in app.metrics.get(), (
+                    app.metrics.get()
+                )
                 app.action.invoke()
                 wait_for(root, lambda: app.status.get() == "已连接")
+                wait_for(
+                    root,
+                    lambda: (
+                        "KiB/s" in app.metrics.get()
+                        and "RTT -" not in app.metrics.get()
+                    ),
+                )
                 assert Path(
                     "/sys/class/net/szut0"
                 ).exists() or "szut0" in subprocess.check_output(

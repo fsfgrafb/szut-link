@@ -10,6 +10,12 @@
 
 历次 WebVPN、CPU 和延迟数据见 [实测记录](NOTES.md)。本轮使用隔离网络，不覆盖真实 WebVPN 跨续期、浏览器脚本兼容性、桌面授权弹窗、整机重启或 Debian 12 升级卸载。
 
+## v0.2.0
+
+- Debian 隔离环境已验证新增、编辑、删除最后一个节点、实时统计、测延迟、动态加减路由、Ping、定向广播和组播查询的响应来源。
+- Windows 在仓库根目录运行 `cargo build -p szut-link --release --locked` 和 `./deploy/windows.ps1`。普通用户运行 `python tools/windows_smoke.py --probe-only` 验证回环握手。无其他隧道的管理员测试机可去掉参数，验证 Wintun 和临时 /32 路由的创建、回收。
+- 真机待验收包括微信扫码后的会话验证、短信和改密交互、实际 Wi-Fi 切换、跨主机游戏发现与 Windows 实际业务流量。扫码时检查官方页面显示二维码，完成后验证会话并执行 probe。不要在日志中保存二维码、验证码或 Cookie。
+
 ## 快速回归
 
 在 Linux 仓库根目录运行。需要 Rust、Python 3、Tk、Xvfb、xauth、iproute2、util-linux、TUN 和可用的用户命名空间。

@@ -10,7 +10,7 @@ use tokio::{
 };
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
-#[cfg(all(feature = "client", target_os = "linux"))]
+#[cfg(feature = "client")]
 pub mod client;
 pub mod logging;
 pub mod server;
@@ -24,6 +24,9 @@ const FIN: u8 = 4;
 const CLOSE: u8 = 5;
 const READY: u8 = 6;
 const CREDIT: u8 = 7;
+const ECHO: u8 = 8;
+const DISCOVER: u8 = 9;
+const RESPONSE: u8 = 10;
 const WINDOW: usize = 16;
 type Payload = tokio_tungstenite::tungstenite::Bytes;
 
@@ -157,6 +160,28 @@ async fn serve_flow(
         return tcp(stream, block, id, rx, out).await;
     }
     let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    if op == DISCOVER {
+        socket.set_broadcast(true)?;
+        socket.set_multicast_ttl_v4(1)?;
+        let mut buf = vec![0; 65535];
+        loop {
+            tokio::select! {
+                packet=rx.recv()=>match packet{
+                    Some((DATA,data))=>{socket.send_to(&data,addr).await?;}
+                    _=>return Ok(())
+                },
+                received=socket.recv_from(&mut buf[6..])=>{
+                    let (len,peer)=received?;
+                    if let SocketAddr::V4(peer)=peer{
+                        buf[..4].copy_from_slice(&peer.ip().octets());
+                        buf[4..6].copy_from_slice(&peer.port().to_be_bytes());
+                        send(out,RESPONSE,id,&buf[..6+len]).await?;
+                    }
+                },
+                _=tokio::time::sleep(idle)=>return Ok(()),
+            }
+        }
+    }
     socket.connect(addr).await?;
     send(out, READY, id, &[]).await?;
     let mut buf = vec![0; 65535];

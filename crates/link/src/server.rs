@@ -2,6 +2,32 @@ use super::*;
 use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
 
+// Linux ping sockets validate the responder and assign their own identifier.
+async fn echo(data: Payload, id: u32, out: &Out) -> Result<()> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    ensure!(
+        (12..=1404).contains(&data.len()) && data[4..6] == [8, 0],
+        "bad echo"
+    );
+    let target = std::net::Ipv4Addr::new(data[0], data[1], data[2], data[3]);
+    ensure!(
+        !target.is_multicast() && !target.is_broadcast(),
+        "invalid ping target"
+    );
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4))?;
+    socket.set_nonblocking(true)?;
+    let socket = UdpSocket::from_std(socket.into())?;
+    socket.connect((target, 0)).await?;
+    socket.send(&data[4..]).await?;
+    let mut reply = [0; 1400];
+    let n = timeout(Duration::from_secs(5), socket.recv(&mut reply)).await??;
+    ensure!(
+        n == data.len() - 4 && reply[..2] == [0, 0] && reply[6..n] == data[10..],
+        "unexpected echo"
+    );
+    send(out, ECHO, id, &[]).await
+}
+
 async fn session(stream: TcpStream, idle: Duration) -> Result<()> {
     stream.set_nodelay(true)?;
     let mut ws = timeout(Duration::from_secs(10), accept_async(stream)).await??;
@@ -20,10 +46,19 @@ async fn session(stream: TcpStream, idle: Duration) -> Result<()> {
             Some(done)=jobs.join_next()=>{finish(done,&mut flows,&out).await?;}
             Some(frame)=frames.recv()=>{
                 if frame.id==0{continue;}
-                if matches!(frame.op,TCP|UDP){
+                if matches!(frame.op,TCP|UDP|DISCOVER|ECHO){
                     let Incoming{id,op,data}=frame;
                     ensure!(id>last,"reused flow ID");
                     last=id;
+                    if op==ECHO{
+                        #[cfg(feature="bench-netns")]
+                        ensure!(std::env::var_os("SZUT_BENCH_HOST").is_none(),"outside test fixture");
+                        if jobs.len()<512{
+                            let writer=out.clone();
+                            jobs.spawn(async move{(id,echo(data,id,&writer).await)});
+                        }
+                        continue;
+                    }
                     let addr:SocketAddr=std::str::from_utf8(&data)?.parse()?;
                     ensure!(addr.is_ipv4() && addr.port()!=0,"bad target");
                     #[cfg(feature="bench-netns")]

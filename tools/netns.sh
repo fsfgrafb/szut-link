@@ -4,10 +4,12 @@ if [[ ${1-} != inside ]]; then
   if [[ $EUID == 0 ]]; then exec unshare -n bash "$0" inside; fi
   exec unshare -Urn bash "$0" inside
 fi
+test "$(ip -o link show | wc -l)" = 1 && ip link show lo >/dev/null || exit 1
 export XDG_STATE_HOME=$(mktemp -d)
 export XDG_CONFIG_HOME=$XDG_STATE_HOME
 trap 'jobs -pr | xargs -r kill 2>/dev/null || true' EXIT
 ip link set lo up
+sh -c 'echo 0 0 > /proc/sys/net/ipv4/ping_group_range'
 unshare -n sleep 60 &
 peer=$!
 sleep 0.1
@@ -17,13 +19,16 @@ ip link set node0 netns "$peer"
 ip addr add 192.0.2.1/24 dev client0
 ip link set client0 up
 "${remote[@]}" ip link set lo up
+"${remote[@]}" sh -c 'echo 0 0 > /proc/sys/net/ipv4/ping_group_range'
 "${remote[@]}" ip link set node0 up
 "${remote[@]}" ip addr add 192.0.2.2/24 dev node0
 "${remote[@]}" ip addr add 10.23.45.67/32 dev lo
+"${remote[@]}" ip addr add 10.23.46.1/24 dev node0
+"${remote[@]}" ip route add 239.23.45.67/32 dev node0 src 10.23.46.1
 "${remote[@]}" ./szut-link-server -c /dev/null &
 server=$!
 "${remote[@]}" python3 -u - <<'PY' &
-import asyncio
+import asyncio,socket
 class Echo(asyncio.DatagramProtocol):
     def connection_made(self,t):self.t=t
     def datagram_received(self,b,addr):
@@ -47,6 +52,10 @@ async def flood(reader,writer):
     finally:
         writer.close()
 async def main():
+    sock=socket.socket(type=socket.SOCK_DGRAM)
+    sock.bind(("",35003))
+    sock.setsockopt(socket.IPPROTO_IP,socket.IP_ADD_MEMBERSHIP,socket.inet_aton("239.23.45.67")+socket.inet_aton("10.23.46.1"))
+    await asyncio.get_running_loop().create_datagram_endpoint(Echo,sock=sock)
     await asyncio.get_running_loop().create_datagram_endpoint(Echo,local_addr=('10.23.45.67',35001))
     server=await asyncio.start_server(tcp,'10.23.45.67',35000)
     bulk=await asyncio.start_server(flood,'10.23.45.67',35002)
@@ -56,6 +65,7 @@ PY
 cat > "$XDG_STATE_HOME/test.toml" <<TOML
 routes=['10.0.0.0/8']
 exclude=['10.8.0.0/16']
+discovery=['10.23.46.255','239.23.45.67']
 ping_interval_secs=1
 pong_timeout_secs=2
 [[nodes]]
@@ -70,6 +80,29 @@ client=$!
 sleep .5
 ip route get 10.23.45.67 | grep szut0
 if ip route get 10.8.0.1 2>/dev/null; then exit 1; fi
+ip route add 10.23.44.0/24 dev client0
+sleep .8
+ip route get 10.23.44.1 | grep client0
+ip route del 10.23.44.0/24 dev client0
+sleep .8
+ip route get 10.23.44.1 | grep szut0
+echo "Route recalculation OK"
+python3 -u - <<'PY'
+import socket,struct
+socket.setdefaulttimeout(3)
+with socket.socket(socket.AF_INET,socket.SOCK_DGRAM,socket.IPPROTO_ICMP) as s:
+    s.sendto(struct.pack("!BBHHH",8,0,0,0,27)+b"hello",("10.23.45.67",0))
+    data,peer=s.recvfrom(2048)
+    assert peer[0]=="10.23.45.67" and data[0]==0 and data[6:]==b"\x00\x1bhello"
+    print("ICMP OK")
+for dest in ("10.23.46.255","239.23.45.67"):
+    with socket.socket(type=socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1)
+        s.sendto(b"find",(dest,35003))
+        data,peer=s.recvfrom(2048)
+        assert data==b"find" and peer[0]!=dest and peer[1]==35003
+        print("Discovery",dest,peer,"OK")
+PY
 # Independent namespaces let both clients allocate flow 1 to the same target.
 unshare -n sleep 45 &
 other=$!
