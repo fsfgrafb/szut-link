@@ -61,13 +61,13 @@ v0.1.1 每个客户端只连当前节点的一条 WebSocket，TCP 读取上限 6
 
 ## 认证与运行
 
-直连节点不需要 WebVPN。WebVPN 使用邮箱或手机验证码，学校要求改密时由用户交互完成。登录会话默认每 600 秒续期，重连读取更新后的票据。非交互模式会话失效时需在终端重新登录。窗口通过 pkexec 启动网络进程，GUI 使用子进程管道交互输入验证码和密码，微信登录按需启动独立扫码进程，使用临时 WebKitGTK 或 WebView2 会话打开校方 CAS 页面，验证成功才保存 WebVPN 会话。
+直连节点不需要 WebVPN。WebVPN 使用邮箱或手机验证码，学校要求改密时由用户交互完成。登录会话默认每 600 秒续期，重连读取更新后的票据。非交互模式会话失效时需在终端重新登录。窗口通过 pkexec 启动网络进程，GUI 使用子进程管道交互输入验证码和密码，微信扫码由 CLI 请求并识别二维码，终端以半块字符渲染，GUI 通过管道接收黑白矩阵，用系统位图控件显示。手机确认后 CLI 完成回调，验证 WebVPN 会话后才保存票据。
 
 服务端无参数时读取 /etc/szut-link/server.toml，缺省使用内置配置。systemd 以 DynamicUser 运行，Restart=on-failure，安装后需显式启用。日志独立于终端，时间精确到毫秒。单文件达到 16 MiB 或跨日时轮换，归档保存 7 天，总量上限约 128 MiB。终端支持 NO_COLOR。
 
 ## 构建
 
-在 Debian amd64 的项目根目录运行 `cargo build --workspace --release --locked`，执行 `bash deploy/package.sh` 生成三个独立 deb 和一个完整 tar 包。仅构建节点可用 `cargo build -p szut-link --no-default-features --bin szut-link-server --release --locked`。图形端在当前用户配置目录保存节点，Linux 网络 CLI 经 pkexec 提权，登录和续期使用提权用户缓存。Linux 桌面端编译需要 libgtk-3-dev，运行需要 GTK 3 和 pkexec。扫码时动态加载 libwebkit2gtk-4.1-0。CLI 和节点无需图形依赖。deb 安装至 /usr/bin，tar 包为 /usr/local/bin，避免混装。
+在 Debian amd64 的项目根目录运行 `cargo build --workspace --release --locked`，执行 `bash deploy/package.sh` 生成三个独立 deb 和一个完整 tar 包。仅构建节点可用 `cargo build -p szut-link --no-default-features --bin szut-link-server --release --locked`。图形端在当前用户配置目录保存节点，Linux 网络 CLI 经 pkexec 提权，登录和续期使用提权用户缓存。Linux 桌面端编译需要 libgtk-3-dev，运行需要 GTK 3 和 pkexec。CLI 和节点无需图形依赖。deb 安装至 /usr/bin，tar 包为 /usr/local/bin，避免混装。
 
 
-Windows 使用 `cargo build --release --locked -p szut-link -p szut-link-gui`，执行 `./deploy/windows.ps1` 打包。主窗口独立于浏览器，扫码助手用系统 .NET Framework 编译器构建并通过 WebView2 SDK 调用系统运行时。网络核心和桌面窗口均不需要 Python。
+Windows 使用 `cargo build --release --locked -p szut-link -p szut-link-gui`，执行 `./deploy/windows.ps1` 打包。网络核心和桌面窗口均不需要 Python。

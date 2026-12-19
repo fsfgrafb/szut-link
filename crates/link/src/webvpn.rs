@@ -1,3 +1,4 @@
+pub mod wechat;
 use aes::{
     Aes128,
     cipher::{Block, BlockEncrypt, KeyInit},
@@ -228,11 +229,7 @@ impl Session {
         Ok(true)
     }
 
-    pub async fn authenticate(
-        &self,
-        identity: &str,
-        mut prompt: impl FnMut(&str) -> Result<String>,
-    ) -> Result<()> {
+    async fn prepare(&self) -> Result<(String, String)> {
         let login = format!(
             "{CAS}login?service=https%3A%2F%2Fwebvpn.szut.edu.cn%2Flogin%3Fcas_login%3Dtrue"
         );
@@ -260,6 +257,15 @@ impl Session {
             .error_for_status()
             .map_err(http_error)?;
         let html = get(login.clone()).await?;
+        Ok((login, html))
+    }
+
+    pub async fn authenticate(
+        &self,
+        identity: &str,
+        mut prompt: impl FnMut(&str) -> Result<String>,
+    ) -> Result<()> {
+        let (login, html) = self.prepare().await?;
         let execution = input(&html, "execution")?;
         let (path, param) = if identity.contains('@') {
             ("sendEmailYzm", "email")
@@ -388,7 +394,13 @@ impl Session {
                 result.contains("修改密码成功"),
                 "CAS password update could not be confirmed"
             );
-            get(format!("{ROOT}/login?cas_login=true")).await?;
+            self.client
+                .get(format!("{ROOT}/login?cas_login=true"))
+                .send()
+                .await
+                .map_err(http_error)?
+                .error_for_status()
+                .map_err(http_error)?;
         }
         ensure!(self.valid().await?, "WebVPN login failed");
         self.cookie()?;

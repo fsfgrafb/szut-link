@@ -36,7 +36,7 @@ fn persist(path: &Path, session: &Session) -> Result<()> {
     result
 }
 
-pub async fn desktop(dir: &Path, ticket: bool) -> Result<()> {
+pub async fn desktop(dir: &Path) -> Result<()> {
     fn ask(label: &str) -> Result<String> {
         println!("PROMPT {}", label.trim());
         std::io::stdout().flush()?;
@@ -47,19 +47,52 @@ pub async fn desktop(dir: &Path, ticket: bool) -> Result<()> {
         );
         Ok(value.trim_end_matches(['\r', '\n']).to_owned())
     }
-    let session = if ticket {
-        let mut header = String::new();
-        std::io::stdin().read_line(&mut header)?;
-        let s = Session::new(Some(header.trim()))?;
-        ensure!(s.valid().await?, "login not complete");
-        s
-    } else {
-        let identity = ask("Email or mobile")?;
-        let s = Session::new(None)?;
-        s.authenticate(&identity, ask).await?;
-        s
-    };
+    let session = Session::new(None)?;
+    session.authenticate(&ask("Email or mobile")?, ask).await?;
     persist(&dir.join("webvpn.cookie"), &session)
+}
+
+pub async fn scan(dir: &Path, gui: bool) -> Result<()> {
+    use szut_link::webvpn::wechat::Event;
+    let session = Session::new(None)?;
+    let login = session.wechat(|event| {
+        match event {
+            Event::Image { side, bits } if gui => println!("QR {side} {bits}"),
+            Event::Image { side, bits } => {
+                let dark = |x: usize, y: usize| bits.as_bytes().get(y * side + x) == Some(&b'1');
+                let mut text = String::new();
+                for y in (0..side).step_by(2) {
+                    text.push_str("\x1b[30;107m");
+                    for x in 0..side {
+                        text.push(match (dark(x, y), dark(x, y + 1)) {
+                            (true, true) => '█',
+                            (true, false) => '▀',
+                            (false, true) => '▄',
+                            _ => ' ',
+                        });
+                    }
+                    text.push_str("\x1b[0m\n");
+                }
+                println!("{text}请用微信扫码并在手机上确认");
+            }
+            Event::Status(status) => println!("{status}"),
+        }
+        std::io::stdout().flush()?;
+        Ok(())
+    });
+    if gui {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = std::io::stdin().read_line(&mut String::new());
+            let _ = tx.send(());
+        });
+        tokio::select! {result=login=>result?,_=rx=>anyhow::bail!("扫码已取消")}
+    } else {
+        login.await?;
+    }
+    persist(&dir.join("webvpn.cookie"), &session)?;
+    println!("WebVPN 登录成功");
+    Ok(())
 }
 
 impl Auth {

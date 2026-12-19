@@ -37,6 +37,7 @@ pub struct Ui {
     controls: Vec<HWND>,
     font: HFONT,
     heading: HFONT,
+    qr: Cell<(HWND, HBITMAP)>,
 }
 impl Ui {
     pub fn new() -> Result<Self> {
@@ -151,8 +152,58 @@ impl Ui {
                 controls,
                 font,
                 heading,
+                qr: Cell::new((null_mut(), null_mut())),
             })
         }
+    }
+    pub fn hide_code(&self) {
+        let (image, bitmap) = self.qr.replace((null_mut(), null_mut()));
+        if !image.is_null() {
+            unsafe {
+                DestroyWindow(image);
+                DeleteObject(bitmap);
+                for &w in &self.controls[PICK..=PROMPT] {
+                    ShowWindow(w, SW_SHOW);
+                }
+            }
+        }
+    }
+    pub fn show_code(&self, side: usize, bits: &[u8]) -> Result<()> {
+        self.hide_code();
+        // SAFETY: CreateBitmap copies all 32-bit pixels. The control and bitmap
+        // stay on this GUI thread and are destroyed in reverse order.
+        unsafe {
+            let dpi = GetDpiForSystem() as i32;
+            let (width, pixels) = raster(side, bits, (294 * dpi / 96) as usize);
+            let w = width as i32;
+            let bitmap = CreateBitmap(w, w, 1, 32, pixels.as_ptr().cast());
+            ensure!(!bitmap.is_null(), "无法创建二维码");
+            let image = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                null(),
+                WS_CHILD | 0x0e,
+                (WIDTH * dpi / 96 - w) / 2,
+                (390 * dpi / 96 - w) / 2,
+                w,
+                w,
+                self.window,
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            if image.is_null() {
+                DeleteObject(bitmap);
+                anyhow::bail!("无法显示二维码")
+            }
+            for &widget in &self.controls[PICK..=PROMPT] {
+                ShowWindow(widget, SW_HIDE);
+            }
+            SendMessageW(image, 0x0172, 0, bitmap as _);
+            ShowWindow(image, SW_SHOW);
+            self.qr.set((image, bitmap));
+        }
+        Ok(())
     }
     pub fn event(&self, idle: bool) -> Option<usize> {
         // Pump one message at a time so commands cannot overwrite each other.
@@ -210,6 +261,7 @@ impl Ui {
 }
 impl Drop for Ui {
     fn drop(&mut self) {
+        self.hide_code();
         unsafe {
             DestroyWindow(self.window);
             DeleteObject(self.font);

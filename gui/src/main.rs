@@ -15,9 +15,6 @@ use std::{
 };
 use ui::*;
 
-const TICKET: &str = "wengine_vpn_ticketwebvpn_szut_edu_cn";
-#[cfg(target_os = "linux")]
-const LOGIN_URL: &str = "https://webvpn.szut.edu.cn/https/77726476706e69737468656265737421f3f652d2342a7d44300d8db9d6562d/cas/login?service=https%3A%2F%2Fwebvpn.szut.edu.cn%2Flogin%3Fcas_login%3Dtrue";
 fn sibling(name: &str) -> Result<PathBuf> {
     Ok(env::current_exe()?.with_file_name(format!("{name}{}", env::consts::EXE_SUFFIX)))
 }
@@ -68,7 +65,6 @@ enum Mode {
     Probe,
     Login,
     Scan,
-    Ticket,
 }
 enum Msg {
     Line(String),
@@ -101,9 +97,7 @@ impl Task {
                 });
                 scope.spawn(|| {
                     for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                        if mode != Mode::Scan {
-                            let _ = tx.send(Msg::Line(line));
-                        }
+                        let _ = tx.send(Msg::Line(line));
                     }
                 });
                 loop {
@@ -144,7 +138,6 @@ struct App {
     vpn: bool,
     deleting: bool,
     task: Option<Task>,
-    ticket: Option<String>,
     closing: bool,
     stop_at: Option<Instant>,
 }
@@ -157,7 +150,6 @@ impl App {
             vpn: false,
             deleting: false,
             task: None,
-            ticket: None,
             closing: false,
             stop_at: None,
         }
@@ -226,30 +218,17 @@ impl App {
                     });
                 c
             }
-            Mode::Scan => {
-                #[cfg(windows)]
-                {
-                    command(sibling("szut-link-qr")?)
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    let mut c = command(env::current_exe()?);
-                    c.arg("--wechat");
-                    c
-                }
-            }
             _ => cli(true)?,
         };
         if mode == Mode::Login {
             cmd.arg("login-ui");
         }
-        if mode == Mode::Ticket {
-            cmd.arg("login-ticket");
+        if mode == Mode::Scan {
+            cmd.arg("wechat-ui");
         }
         let mut task = Task::start(cmd, mode)?;
         match mode {
             Mode::Probe | Mode::Tunnel => task.send("")?,
-            Mode::Ticket => task.send(&self.ticket.take().context("未取得会话")?)?,
             _ => {}
         }
         self.task = Some(task);
@@ -275,20 +254,18 @@ impl App {
             self.closing = true;
         }
         if let Some(task) = &mut self.task {
-            if id == SUBMIT {
+            if id == SUBMIT && task.mode != Mode::Scan {
                 let answer = self.ui.get(INPUT);
                 self.ui.set(INPUT, "");
                 self.ui.enable(INPUT, false);
                 self.ui.enable(SUBMIT, false);
                 task.send(&answer)?;
-            } else if matches!(id, EXIT | CONNECT) && self.stop_at.is_none() {
+            } else if matches!(id, EXIT | CONNECT | SUBMIT) && self.stop_at.is_none() {
                 task.input.take();
                 self.stop_at = Some(Instant::now());
                 self.ui.enable(CONNECT, false);
                 self.ui.set(STATUS, "正在停止");
-                if task.mode == Mode::Scan {
-                    let _ = task.cancel.send(());
-                }
+                self.ui.enable(SUBMIT, false);
             }
             return Ok(());
         }
@@ -332,10 +309,20 @@ impl App {
         Ok(())
     }
     fn line(&mut self, mode: Mode, line: &str) -> Result<()> {
-        if mode == Mode::Scan {
-            if line.starts_with(&format!("{TICKET}=")) {
-                self.ticket = Some(line.to_owned());
-            }
+        if let Some(qr) = line.strip_prefix("QR ") {
+            ensure!(mode == Mode::Scan, "二维码状态错误");
+            let (side, bits) = qr.split_once(' ').context("二维码格式错误")?;
+            let side: usize = side.parse()?;
+            ensure!(
+                (29..=185).contains(&side)
+                    && bits.len() == side * side
+                    && bits.bytes().all(|v| matches!(v, b'0' | b'1')),
+                "二维码尺寸错误"
+            );
+            self.ui.show_code(side, bits.as_bytes())?;
+            self.ui.set(NOTICE, "请用微信扫码，在手机上确认登录。");
+            self.ui.set(SUBMIT, "取消");
+            self.ui.enable(SUBMIT, true);
         } else if let Some(prompt) = line.strip_prefix("PROMPT ") {
             let label = match prompt {
                 "Email or mobile" => "邮箱或手机号",
@@ -390,6 +377,10 @@ impl App {
             match task.rx.try_recv() {
                 Ok(Msg::Line(line)) => self.line(mode, &line)?,
                 Ok(Msg::Done(ok)) => {
+                    if mode == Mode::Scan {
+                        self.ui.hide_code();
+                        self.ui.set(SUBMIT, "提交");
+                    }
                     self.task = None;
                     let cancelled = self.stop_at.take().is_some();
                     self.render();
@@ -398,16 +389,8 @@ impl App {
                         self.ui.set(METRICS, "↑ —       ↓ —       RTT —");
                     }
                     if cancelled {
-                        self.ticket = None;
                         self.ui.set(NOTICE, "已停止");
-                    } else if mode == Mode::Scan {
-                        if ok && self.ticket.is_some() {
-                            self.start(Mode::Ticket)?;
-                        } else {
-                            self.ui
-                                .set(NOTICE, "扫码未完成，请检查系统 WebView2 或 WebKitGTK 4.1。");
-                        }
-                    } else if ok && matches!(mode, Mode::Login | Mode::Ticket) {
+                    } else if ok && matches!(mode, Mode::Login | Mode::Scan) {
                         self.ui.set(NOTICE, "WebVPN 登录成功");
                     } else if !ok {
                         self.ui.set(STATUS, "操作失败");
@@ -446,16 +429,6 @@ impl App {
     }
 }
 fn main() -> Result<()> {
-    #[cfg(target_os = "linux")]
-    if env::args().nth(1).as_deref() == Some("--wechat") {
-        use std::io::IsTerminal;
-        ensure!(!std::io::stdout().is_terminal(), "请从主窗口打开扫码登录");
-        return ui::wechat();
-    }
-    #[cfg(target_os = "linux")]
-    if env::args().nth(1).as_deref() == Some("--smoke-webkit") {
-        return ui::wechat();
-    }
     let ui = Ui::new()?;
     if env::args().nth(1).as_deref() == Some("--smoke") {
         return smoke::run(ui, env::args().nth(2).as_deref() == Some("--tun"));

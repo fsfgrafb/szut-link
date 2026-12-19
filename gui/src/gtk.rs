@@ -16,7 +16,9 @@ unsafe extern "C" {
     fn gtk_window_new(kind: i32) -> Ptr;
     fn gtk_window_set_title(window: Ptr, title: Str);
     fn gtk_window_set_resizable(window: Ptr, setting: i32);
-    fn gtk_window_set_default_size(window: Ptr, w: i32, h: i32);
+    fn gtk_image_new_from_pixbuf(image: Ptr) -> Ptr;
+    fn gtk_widget_hide(widget: Ptr);
+    fn gtk_widget_show(widget: Ptr);
     fn gtk_widget_set_size_request(widget: Ptr, w: i32, h: i32);
     fn gtk_widget_set_sensitive(widget: Ptr, on: i32);
     fn gtk_widget_show_all(widget: Ptr);
@@ -47,6 +49,7 @@ unsafe extern "C" {
 }
 #[link(name = "gobject-2.0")]
 unsafe extern "C" {
+    fn g_object_unref(obj: Ptr);
     fn g_signal_connect_data(
         object: Ptr,
         signal: Str,
@@ -83,7 +86,15 @@ fn window() -> Result<Ptr> {
         Ok(w)
     }
 }
+#[link(name = "gdk_pixbuf-2.0")]
+unsafe extern "C" {
+    fn gdk_pixbuf_new(colorspace: i32, alpha: i32, bits: i32, w: i32, h: i32) -> Ptr;
+    fn gdk_pixbuf_get_pixels(image: Ptr) -> *mut u8;
+    fn gdk_pixbuf_get_rowstride(image: Ptr) -> i32;
+}
 pub struct Ui {
+    panel: Ptr,
+    qr: Cell<Ptr>,
     window: Ptr,
     controls: Vec<Ptr>,
 }
@@ -132,8 +143,52 @@ impl Ui {
                 controls.push(widget);
             }
             gtk_widget_show_all(window);
-            Ok(Self { window, controls })
+            Ok(Self {
+                window,
+                controls,
+                panel,
+                qr: Cell::new(null_mut()),
+            })
         }
+    }
+    pub fn hide_code(&self) {
+        let image = self.qr.replace(null_mut());
+        if !image.is_null() {
+            unsafe {
+                gtk_widget_destroy(image);
+                for &w in &self.controls[PICK..=PROMPT] {
+                    gtk_widget_show(w);
+                }
+            }
+        }
+    }
+    pub fn show_code(&self, side: usize, bits: &[u8]) -> Result<()> {
+        self.hide_code();
+        let (width, pixels) = raster(side, bits, 294);
+        let w = width as i32;
+        // SAFETY: the new RGBA pixbuf owns width rows, including row padding.
+        unsafe {
+            let pix = gdk_pixbuf_new(0, 1, 8, w, w);
+            ensure!(!pix.is_null(), "无法创建二维码");
+            let dst = gdk_pixbuf_get_pixels(pix);
+            let stride = gdk_pixbuf_get_rowstride(pix) as usize;
+            for y in 0..width {
+                std::ptr::copy_nonoverlapping(
+                    pixels.as_ptr().add(y * width).cast::<u8>(),
+                    dst.add(y * stride),
+                    width * 4,
+                );
+            }
+            let image = gtk_image_new_from_pixbuf(pix);
+            g_object_unref(pix);
+            for &widget in &self.controls[PICK..=PROMPT] {
+                gtk_widget_hide(widget);
+            }
+            gtk_fixed_put(self.panel, image, (WIDTH - w) / 2, 48 + (294 - w) / 2);
+            gtk_widget_show(image);
+            self.qr.set(image);
+        }
+        Ok(())
     }
     pub fn event(&self, idle: bool) -> Option<usize> {
         unsafe {
@@ -194,7 +249,3 @@ impl Drop for Ui {
         }
     }
 }
-
-#[path = "webkit.rs"]
-mod webkit;
-pub use webkit::wechat;

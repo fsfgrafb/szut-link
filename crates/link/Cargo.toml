@@ -1,15 +1,18 @@
 [package]
 name="szut-link"
-version="0.3.0"
+version="0.3.1"
 edition="2024"
 
 [features]
 bench-netns=[]
 default=["client","webvpn"]
-webvpn=["client","dep:rpassword","dep:reqwest","dep:num-bigint","dep:regex","dep:rustls","dep:aes","tokio-tungstenite/rustls-tls-webpki-roots"]
+webvpn=["client","dep:image","dep:quircs","dep:getrandom","dep:rpassword","dep:reqwest","dep:num-bigint","dep:regex","dep:rustls","dep:aes","tokio-tungstenite/rustls-tls-webpki-roots"]
 client=["dep:etherparse","dep:netstack-smoltcp","dep:libc","dep:ipnet"]
 
 [dependencies]
+image={version="0.25",default-features=false,features=["png","jpeg"],optional=true}
+quircs={version="0.10",optional=true}
+getrandom={version="0.3",optional=true}
 rpassword={version="7",optional=true}
 reqwest={version="0.12",default-features=false,features=["rustls-tls-webpki-roots","json","cookies"],optional=true}
 num-bigint={version="0.4",optional=true}

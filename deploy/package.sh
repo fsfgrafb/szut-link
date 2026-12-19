@@ -40,7 +40,6 @@ for name in szut-link szut-link-server szut-link-gui; do
             ;;
         szut-link-gui)
             deps="szut-link (= $version), libgtk-3-0, pkexec"
-            section="Suggests: libwebkit2gtk-4.1-0"
             install -Dm644 deploy/szut-link.desktop "$root/usr/share/applications/szut-link.desktop"
             ;;
     esac

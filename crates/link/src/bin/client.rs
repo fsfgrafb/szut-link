@@ -24,7 +24,9 @@ async fn main() -> anyhow::Result<()> {
             #[cfg(feature = "webvpn")]
             "--login" => identity = Some(args.next().context("expected email or mobile")?),
             #[cfg(feature = "webvpn")]
-            "login-ui" | "login-ticket" | "login" | "logout" => action = arg,
+            "login-ui" | "wechat-ui" | "login" | "logout" => action = arg,
+            #[cfg(feature = "webvpn")]
+            "--wechat" => action = "wechat".to_owned(),
             "--exit-on-eof" => supervised = true,
             "--low-latency" => bail!("--low-latency was removed; start without it"),
             "--node" => explicit = Some(args.next().context("expected node")?),
@@ -32,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
             "-h" | "--help" => {
                 println!(
                     "szut-link [-c client.toml] [--node NAME] [check|nodes|probe]
-WebVPN feature: [login|logout] [--login EMAIL_OR_MOBILE]"
+WebVPN feature: [login [--wechat]|logout] [--login EMAIL_OR_MOBILE]"
                 );
                 return Ok(());
             }
@@ -46,7 +48,8 @@ WebVPN feature: [login|logout] [--login EMAIL_OR_MOBILE]"
     let dir = logging::state_dir("szut-link");
     #[cfg(feature = "webvpn")]
     match action.as_str() {
-        "login-ui" | "login-ticket" => return auth::desktop(&dir, action == "login-ticket").await,
+        "login-ui" => return auth::desktop(&dir).await,
+        "wechat-ui" | "wechat" => return auth::scan(&dir, action == "wechat-ui").await,
         "logout" => return auth::logout(&dir),
         "login" => {
             auth::Auth::open(&dir, identity, true).await?;

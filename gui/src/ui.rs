@@ -59,5 +59,20 @@ mod platform;
 #[path = "gtk.rs"]
 mod platform;
 pub use platform::Ui;
-#[cfg(target_os = "linux")]
-pub use platform::wechat;
+
+// Render an integral number of physical pixels per module to prevent interpolation.
+fn raster(side: usize, bits: &[u8], limit: usize) -> (usize, Vec<u32>) {
+    let scale = (limit / side).max(1);
+    let width = side * scale;
+    let pixels = (0..width * width)
+        .map(|i| {
+            let cell = (i / width / scale) * side + i % width / scale;
+            if bits[cell] == b'1' {
+                0xff000000
+            } else {
+                0xffffffff
+            }
+        })
+        .collect();
+    (width, pixels)
+}
