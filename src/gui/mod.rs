@@ -568,7 +568,7 @@ impl App {
     fn poll(&mut self, w: &Desktop) -> Result<()> {
         if let Some(menu) = &self.menu
             && menu.window().is_visible()
-            && !platform::menu_active()
+            && platform::menu_dismissed()
         {
             menu.hide()?;
         }
@@ -602,7 +602,11 @@ impl App {
                 menu.set_enabled_now(self.want);
                 menu.set_dark(w.get_dark());
                 menu.set_state(w.get_status());
-                platform::popup(menu)?;
+                if menu.window().is_visible() {
+                    menu.hide()?
+                } else {
+                    platform::popup(menu)?;
+                }
             }
             7 => {
                 if self.visible {

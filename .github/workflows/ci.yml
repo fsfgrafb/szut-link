@@ -131,7 +131,11 @@ jobs:
           sha256sum -c SHA256SUMS
           printf '%s %s\n' "$tag" "$(sha256sum szut-link-windows-amd64.zip | cut -d' ' -f1)" > release.txt
           openssl dgst -sha256 -sign <(printf '%s\n' "$RELEASE_KEY") -out release.sig release.txt
+          openssl pkey -in <(printf '%s\n' "$RELEASE_KEY") -pubout -out "$RUNNER_TEMP/release.pub"
           unset RELEASE_KEY
+          openssl dgst -sha256 -verify "$RUNNER_TEMP/release.pub" -signature release.sig release.txt
+          modulus=$(openssl rsa -pubin -in "$RUNNER_TEMP/release.pub" -modulus -noout | cut -d= -f2)
+          python3 -c 'import sys,base64,xml.etree.ElementTree as ET; pub=ET.parse("../src/gui/update-public.xml"); assert bytes.fromhex(sys.argv[1]) == base64.b64decode(pub.findtext("Modulus")) and pub.findtext("Exponent") == "AQAB"' "$modulus"
           gh release create "$tag" --target "$GITHUB_SHA" --title "szut-link $tag" --generate-notes \
             "szut-link_${version}_amd64.deb" "szut-link-server_${version}_amd64.deb" \
             szut-link-linux-amd64.tar.gz szut-link-windows-amd64.zip SHA256SUMS release.txt release.sig

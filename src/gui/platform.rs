@@ -249,21 +249,37 @@ pub fn popup(menu: &QuickMenu) -> Result<()> {
         let mut pt = POINT::default();
         GetCursorPos(&mut pt);
         menu.show()?;
-        let h = FindWindowW(null_mut(), wide("szut-link · 快捷菜单").as_ptr());
-        if !h.is_null() {
-            let mut r = RECT::default();
-            GetWindowRect(h, &mut r);
-            let x = (pt.x - (r.right - r.left)).max(GetSystemMetrics(SM_XVIRTUALSCREEN));
-            let y = (pt.y - (r.bottom - r.top)).max(GetSystemMetrics(SM_YVIRTUALSCREEN));
-            SetWindowPos(h, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
-            SetForegroundWindow(h);
-        }
+        // The winit backend creates the native window after show returns.
+        slint::Timer::single_shot(Duration::from_millis(35), move || {
+            let h = FindWindowW(null_mut(), wide("szut-link · 快捷菜单").as_ptr());
+            if !h.is_null() {
+                let mut r = RECT::default();
+                GetWindowRect(h, &mut r);
+                let x = (pt.x - (r.right - r.left)).max(GetSystemMetrics(SM_XVIRTUALSCREEN));
+                let y = (pt.y - (r.bottom - r.top)).max(GetSystemMetrics(SM_YVIRTUALSCREEN));
+                SetWindowPos(h, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
+                SetForegroundWindow(h);
+            }
+        });
     }
     Ok(())
 }
-pub fn menu_active() -> bool {
+pub fn menu_dismissed() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON,
+    };
     unsafe {
         let h = FindWindowW(null_mut(), wide("szut-link · 快捷菜单").as_ptr());
-        !h.is_null() && GetForegroundWindow() == h
+        if h.is_null() {
+            return false;
+        }
+        let mut rect = RECT::default();
+        let mut pt = POINT::default();
+        GetWindowRect(h, &mut rect);
+        GetCursorPos(&mut pt);
+        let outside =
+            pt.x < rect.left || pt.x >= rect.right || pt.y < rect.top || pt.y >= rect.bottom;
+        (GetForegroundWindow() == h && GetAsyncKeyState(VK_ESCAPE as i32) < 0)
+            || (outside && GetAsyncKeyState(VK_LBUTTON as i32) < 0)
     }
 }
