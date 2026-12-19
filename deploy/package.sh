@@ -11,7 +11,7 @@ mkdir -p "$out"
 for name in szut-link szut-link-server; do
     install -Dm755 "$bin/$name" "$stage/usr/local/bin/$name"
 done
-install -Dm755 gui/client.py "$stage/usr/local/bin/szut-link-gui"
+install -Dm755 "$bin/szut-link-gui" "$stage/usr/local/bin/szut-link-gui"
 install -Dm644 deploy/szut-link.desktop "$stage/usr/share/applications/szut-link.desktop"
 install -Dm644 deploy/szut-link-server.service "$stage/etc/systemd/system/szut-link-server.service"
 install -d "$stage/usr/share/doc/szut-link/examples"
@@ -39,9 +39,8 @@ for name in szut-link szut-link-server szut-link-gui; do
             sed -i 's|/usr/local/bin/|/usr/bin/|' "$root/lib/systemd/system/$name.service"
             ;;
         szut-link-gui)
-            deps="szut-link (= $version), python3 (>= 3.11), python3-tk, pkexec"
-            section="Suggests: python3-pyqt6.qtwebengine"
-            arch=all
+            deps="szut-link (= $version), libgtk-3-0, pkexec"
+            section="Suggests: libwebkit2gtk-4.1-0"
             install -Dm644 deploy/szut-link.desktop "$root/usr/share/applications/szut-link.desktop"
             ;;
     esac
@@ -56,4 +55,4 @@ Description: $name for IPv4 TCP and UDP forwarding over WebSocket
 CONTROL
     dpkg-deb --root-owner-group --build "$root" "$out/${name}_${version}_${arch}.deb"
 done
-(cd "$out" && sha256sum szut-link-linux-amd64.tar.gz "szut-link_${version}_amd64.deb" "szut-link-server_${version}_amd64.deb" "szut-link-gui_${version}_all.deb" > SHA256SUMS)
+(cd "$out" && sha256sum szut-link-linux-amd64.tar.gz "szut-link_${version}_amd64.deb" "szut-link-server_${version}_amd64.deb" "szut-link-gui_${version}_amd64.deb" > SHA256SUMS)

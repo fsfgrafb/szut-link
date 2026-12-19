@@ -1,4 +1,4 @@
-name: Debian CI
+name: Debian and Windows CI
 on:
   push:
     branches: ['**']
@@ -12,6 +12,7 @@ jobs:
     container: rust:bookworm
     steps:
       - uses: actions/checkout@v4
+      - run: apt-get update && apt-get install -y --no-install-recommends libgtk-3-dev
       - run: rustup component add rustfmt clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -24,11 +25,17 @@ jobs:
           name: szut-link-linux-amd64
           path: dist/
   desktop:
+    needs: check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb xauth
-      - run: xvfb-run -a /usr/bin/python3 gui/test_client.py
+      - uses: actions/download-artifact@v4
+        with:
+          name: szut-link-linux-amd64
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 xvfb xauth
+          tar xzf szut-link-linux-amd64.tar.gz
+          xvfb-run -a usr/local/bin/szut-link-gui --smoke-webkit
   linux-tun:
     needs: check
     runs-on: ubuntu-latest
@@ -48,8 +55,8 @@ jobs:
       - name: Run the packaged GUI against the packaged client in a private network
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk xvfb xauth
-          sudo timeout 45 unshare -n xvfb-run -a /usr/bin/python3 tools/desktop_smoke.py usr/local/bin
+          sudo apt-get install -y libgtk-3-0t64 xvfb xauth
+          sudo timeout 45 unshare -n xvfb-run -a bash tools/desktop_smoke.sh usr/local/bin
       - name: Exercise continuous TCP, UDP and HTTP probes
         run: |
           cd usr/local/bin
@@ -75,9 +82,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: cargo build -p szut-link --locked --release
+      - run: cargo build -p szut-link -p szut-link-gui --locked --release
       - run: ./deploy/windows.ps1
-      - run: python gui/test_client.py
+      - run: |
+          $gui = Start-Process dist/windows/szut-link-gui.exe -ArgumentList '--smoke' -PassThru
+          if (!$gui.WaitForExit(30000) -or $gui.ExitCode -ne 0) { throw 'Native GUI smoke failed' }
+          if (tar -tf dist/szut-link-windows-amd64.zip | Select-String '\.pyw?$') { throw 'Python frontend found' }
       - run: python -m pip install websockets==15.0.1
       - run: python tools/windows_smoke.py
       - uses: actions/upload-artifact@v4
@@ -126,4 +136,4 @@ jobs:
           sha256sum -c SHA256SUMS
           gh release create "$tag" --target "$GITHUB_SHA" --title "szut-link $tag" --generate-notes \
             "szut-link_${version}_amd64.deb" "szut-link-server_${version}_amd64.deb" \
-            "szut-link-gui_${version}_all.deb" szut-link-linux-amd64.tar.gz szut-link-windows-amd64.zip SHA256SUMS
+            "szut-link-gui_${version}_amd64.deb" szut-link-linux-amd64.tar.gz szut-link-windows-amd64.zip SHA256SUMS
