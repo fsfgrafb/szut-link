@@ -14,7 +14,7 @@ jobs:
   sync:
     if: github.ref == 'refs/heads/main' && github.repository == 'fsfgrafb/szut-link'
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,6 +35,11 @@ jobs:
           export GIT_ASKPASS="$RUNNER_TEMP/gitee-askpass"
           printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$GITEE_TOKEN"' > "$GIT_ASKPASS"
           chmod 700 "$GIT_ASKPASS"
-          git -c credential.helper= push "https://fsfgrafb@gitee.com/$repo.git" HEAD:main "refs/tags/$tag"
+          for attempt in 1 2 3; do
+            timeout 90 git -c credential.helper= -c http.version=HTTP/1.1 push \
+              "https://fsfgrafb@gitee.com/$repo.git" HEAD:main "refs/tags/$tag" && break
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            sleep 5
+          done
           gh release download "$tag" --dir "$RUNNER_TEMP/assets"
           python3 tools/build/gitee.py "$RUNNER_TEMP"

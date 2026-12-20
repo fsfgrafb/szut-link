@@ -1,5 +1,6 @@
 """Publish GitHub's existing assets. Retrying an interrupted run fills only missing files."""
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from time import sleep
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
@@ -16,19 +18,28 @@ API = f"https://gitee.com/api/v5/repos/{REPO}/releases"
 
 
 def read(path):
-    with urlopen(API + path, timeout=30) as response:
-        return json.load(response)
+    for attempt in range(4):
+        try:
+            with urlopen(API + path, timeout=15) as response:
+                return json.load(response)
+        except OSError as e:
+            if attempt == 3 or isinstance(e, HTTPError) and e.code < 500:
+                raise
+            print("Retrying Gitee metadata", path, flush=True)
+            sleep(2 ** attempt)
 
 
 def publish(path, *, metadata=None, file=None):
     # Only send credentials in the request body, never in URLs or process arguments.
     token = os.environ["GITEE_TOKEN"]
-    cmd = ["curl", "--fail", "--silent", "--show-error", "--max-time", "180", API + path]
+    cmd = ["curl", "--fail", "--silent", "--show-error", "--http1.1",
+           "--connect-timeout", "15", "--max-time", "420", API + path]
     if file is not None:
-        cmd += ["-F", "access_token=<-", "-F", f"file=@{file}"]
+        cmd += ["-H", "Expect:", "-F", "access_token=<-", "-F", f"file=@{file}",
+                "-w", "%{stderr}HTTP %{response_code} uploaded %{size_upload} bytes in %{time_total}s\n"]
         payload = token
     else:
-        cmd += ["-X", "PATCH" if path else "POST", "--json", "@-"]
+        cmd += ["--retry", "3", "-X", "PATCH" if path else "POST", "--json", "@-"]
         payload = json.dumps(dict(metadata, access_token=token))
     return json.loads(subprocess.check_output(cmd, input=payload.encode()))
 
@@ -60,18 +71,41 @@ def mirror(folder):
     if current is None:
         current = publish("", metadata=dict(fields, prerelease=True, target_commitish="main"))
     path = f"/{int(current['id'])}"
-    existing = {a["name"] for a in read(path + "/attach_files") or []}
-    for name, file in files.items():
-        if name not in existing:
-            print("Uploading", name, flush=True)
-            publish(path + "/attach_files", file=file)
+    attachments = path + "/attach_files"
+    existing = {a["name"] for a in read(attachments) or []}
+
+    def sync(name):
+        for attempt in range(3):
+            if name in existing:
+                break
+            try:
+                print("Uploading", name, flush=True)
+                publish(attachments, file=files[name])
+                break
+            except subprocess.CalledProcessError as err:
+                if attempt == 2 or (attempt and err.returncode == 28):
+                    raise
+                # The server may have accepted a file before our connection timed out.
+                sleep(5)
+                if any(a["name"] == name for a in read(attachments) or []):
+                    break
         # Check public downloads too, including assets left by a previous run.
         url = f"https://gitee.com/{REPO}/releases/download/{tag}/{name}"
-        with urlopen(url, timeout=90) as response:
-            digest = hashlib.file_digest(response, "sha256").hexdigest()
+        for attempt in range(3):
+            try:
+                with urlopen(url, timeout=90) as response:
+                    digest = hashlib.file_digest(response, "sha256").hexdigest()
+                break
+            except OSError:
+                if attempt == 2:
+                    raise
+                sleep(5)
         if "sha256:" + digest != expected[name]:
             raise ValueError(f"Gitee attachment differs from GitHub: {name}")
         print("Verified", name, flush=True)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(sync, names))
     if current.get("prerelease") or current["body"] != body:
         publish(path, metadata=dict(fields, prerelease=False))
     if read("/latest")["tag_name"] != tag:
