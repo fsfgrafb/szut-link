@@ -21,6 +21,12 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         Ok(())
     };
     w.show()?;
+    // Windows Server can request reduced motion. Only the offline harness
+    // needs intermediate frames, so override the local Slint context only.
+    i_slint_core::with_existing_context(|ctx| {
+        eprintln!("Desktop motion preference: {:?}", ctx.motion_preference());
+        ctx.set_motion_preference(i_slint_core::MotionPreference::NoPreference);
+    })?;
     // Smoke runs before winit enters its event loop. Apply the test DPI
     // here so snapshots and pointer checks use the requested scale.
     if let Some(scale_factor) = env::var("SLINT_SCALE_FACTOR")
@@ -106,11 +112,15 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     settle()?;
     let nav_end = w.window().take_snapshot()?;
     let nav_top = nav_end.width() as usize * (nav_end.height() as usize * 500 / 560);
+    ensure!(w.get_page() == 0, "悬停导致切页");
     ensure!(
-        w.get_page() == 0
-            && nav_start.as_slice()[nav_top..] != nav_middle.as_slice()[nav_top..]
+        nav_start.as_slice()[nav_top..] != nav_end.as_slice()[nav_top..],
+        "悬停未移动高亮"
+    );
+    ensure!(
+        nav_start.as_slice()[nav_top..] != nav_middle.as_slice()[nav_top..]
             && nav_middle.as_slice()[nav_top..] != nav_end.as_slice()[nav_top..],
-        "悬停应移动高亮但不切页"
+        "悬停动画缺少中间帧"
     );
     for gap in [277., 143.] {
         click(gap, nav_y);
@@ -194,12 +204,14 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
             delta_y,
         })
     };
-    recent.push("12:00:01", "错误标记：日志末尾");
+    // Hosted runners may have no CJK fonts. Keep the color markers and
+    // horizontal overflow measurable even if those glyphs are missing.
+    recent.push("12:00:01", "错误标记：日志末尾 END");
     w.set_log_revision(1);
     ensure!(marker_visible()?, "日志未自动滚动至末尾");
     scroll(180.);
     ensure!(!marker_visible()?, "无法上翻日志");
-    recent.push("12:00:02", "错误标记：新日志");
+    recent.push("12:00:02", "错误标记：新日志 NEW");
     w.set_log_revision(2);
     ensure!(!marker_visible()?, "新日志打断了历史阅读");
     scroll(-1000.);
@@ -207,7 +219,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     for _ in 0..30 {
         recent.push("12:00:03", "测试");
     }
-    recent.push("12:00:04", "错误标记：继续跟随");
+    recent.push("12:00:04", "错误标记：继续跟随 FOLLOW");
     w.set_log_revision(3);
     ensure!(marker_visible()?, "日志未恢复跟随");
     w.set_page(0);
@@ -216,7 +228,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     ensure!(marker_visible()?, "重新进入日志页未显示最新日志");
     recent.push(
         "12:00:05",
-        "正在连接  WebVPN  这是一个很长的测试节点名称，用来检查横向滚动条和长日志显示",
+        "正在连接 WebVPN  This long node name exercises horizontal scrolling in the log viewer",
     );
     w.set_log_revision(4);
     let _ = marker_visible()?;

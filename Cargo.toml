@@ -68,11 +68,12 @@ portable = [
 
 # Local benchmark and desktop acceptance builds only.
 bench-netns = []
-gui-smoke = ["gui"]
+gui-smoke = ["gui", "dep:i-slint-core"]
 
 [dependencies]
 tiny-skia={version="0.12",default-features=false,features=["std","simd"],optional=true}
 slint={version="1.16",default-features=false,features=["std","compat-1-2","raw-window-handle-06","backend-winit","renderer-software"],optional=true}
+i-slint-core={version="1.19.1",default-features=false,optional=true}
 raw-window-handle={version="0.6",optional=true}
 image={version="0.25",default-features=false,features=["png","jpeg"],optional=true}
 quircs={version="0.10",optional=true}

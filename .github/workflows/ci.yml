@@ -90,7 +90,8 @@ jobs:
           $err = Join-Path $env:RUNNER_TEMP 'desktop-smoke.log'
           $gui = Start-Process dist/windows/szut-link-smoke.exe -ArgumentList '--smoke' -PassThru -RedirectStandardError $err
           if (!$gui.WaitForExit(90000)) { $gui.Kill(); throw 'Desktop smoke timed out' }
-          if ($gui.ExitCode -ne 0) { Get-Content $err; throw "Desktop smoke failed ($($gui.ExitCode))" }
+          Get-Content $err
+          if ($gui.ExitCode -ne 0) { throw "Desktop smoke failed ($($gui.ExitCode))" }
       - run: python -m pip install websockets==15.0.1
       - run: python tools/test/windows_smoke.py
       - run: powershell.exe -NoProfile -File tools/test/update.ps1

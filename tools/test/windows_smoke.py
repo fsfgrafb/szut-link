@@ -129,6 +129,9 @@ with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
                         break
                     time.sleep(0.2)
                 else:
+                    for path in (log, Path("szut-link/gui.log")):
+                        if path.is_file():
+                            print(path.read_text(encoding="utf-8", errors="replace")[-1500:])
                     raise RuntimeError("Wintun did not start")
                 routes = subprocess.check_output(["route", "print", "-4"])
                 assert b"192.0.2.111" in routes
