@@ -1,18 +1,65 @@
 [package]
 name="szut-link"
-version="0.6.0"
+version="0.7.0"
 autobins=false
 build="tools/build/gui.rs"
 edition="2024"
 
 [features]
-bench-netns=[]
-default=["client","server","webvpn"]
-server=["network"]
-network=["dep:tokio", "dep:tokio-tungstenite", "dep:futures-util", "dep:chrono", "dep:socket2"]
-gui=["dep:ipnet","dep:tiny-skia","dep:resvg","dep:chrono","dep:slint","dep:raw-window-handle","windows-sys/Win32_UI_Shell","windows-sys/Win32_System_Threading","windows-sys/Win32_System_Com","windows-sys/Win32_System_Registry","windows-sys/Win32_Security","windows-sys/Win32_Security_Cryptography","dep:toml_edit","dep:windows-sys","windows-sys/Win32_Foundation","windows-sys/Win32_Graphics_Gdi","windows-sys/Win32_System_LibraryLoader","windows-sys/Win32_UI_WindowsAndMessaging","windows-sys/Win32_UI_HiDpi","windows-sys/Win32_UI_Controls","windows-sys/Win32_UI_Input_KeyboardAndMouse"]
-webvpn=["client","dep:image","dep:quircs","dep:getrandom","dep:rpassword","dep:reqwest","dep:serde_json","dep:num-bigint","dep:regex","dep:rustls","dep:aes","tokio-tungstenite/rustls-tls-webpki-roots"]
-client=["network","dep:wintun","dep:windows-sys","dep:etherparse","dep:netstack-smoltcp","dep:libc","dep:ipnet"]
+default = ["server", "webvpn"]
+network = ["dep:tokio", "dep:tokio-tungstenite", "dep:futures-util", "dep:chrono"]
+server = ["network", "dep:socket2"]
+client = [
+    "network",
+    "tokio/signal",
+    "tokio/process",
+    "dep:wintun",
+    "dep:windows-sys",
+    "dep:etherparse",
+    "dep:netstack-smoltcp",
+    "dep:libc",
+    "dep:ipnet",
+]
+webvpn = [
+    "client",
+    "dep:image",
+    "dep:quircs",
+    "dep:getrandom",
+    "dep:rpassword",
+    "dep:reqwest",
+    "dep:serde_json",
+    "dep:num-bigint",
+    "dep:regex",
+    "dep:aes",
+    "tokio-tungstenite/rustls-tls-webpki-roots",
+]
+gui = [
+    "dep:ipnet",
+    "dep:tiny-skia",
+    "dep:resvg",
+    "dep:chrono",
+    "dep:slint",
+    "dep:raw-window-handle",
+    "windows-sys/Win32_UI_Shell",
+    "windows-sys/Win32_System_Threading",
+    "windows-sys/Win32_System_Com",
+    "windows-sys/Win32_System_Registry",
+    "windows-sys/Win32_Security",
+    "windows-sys/Win32_Security_Cryptography",
+    "dep:toml_edit",
+    "dep:windows-sys",
+    "windows-sys/Win32_Foundation",
+    "windows-sys/Win32_Graphics_Gdi",
+    "windows-sys/Win32_System_LibraryLoader",
+    "windows-sys/Win32_UI_WindowsAndMessaging",
+    "windows-sys/Win32_UI_HiDpi",
+    "windows-sys/Win32_UI_Controls",
+    "windows-sys/Win32_UI_Input_KeyboardAndMouse",
+]
+
+# Local benchmark and desktop acceptance builds only.
+bench-netns = []
+gui-smoke = ["gui"]
 
 [dependencies]
 tiny-skia={version="0.12",default-features=false,features=["std","simd"],optional=true}
@@ -26,9 +73,8 @@ reqwest={version="0.12",default-features=false,features=["rustls-tls-webpki-root
 num-bigint={version="0.4",optional=true}
 regex={version="1",optional=true}
 aes={version="0.8",optional=true}
-rustls={version="0.23",default-features=false,features=["ring","std","tls12"],optional=true}
 toml_edit={version="0.25",optional=true}
-tokio={optional=true,version="1",features=["rt-multi-thread","macros","net","time","sync","signal","io-util","process"]}
+tokio={optional=true,version="1",features=["rt-multi-thread","macros","net","time","sync","io-util"]}
 tokio-tungstenite={version="0.30",optional=true}
 futures-util={optional=true,version="0.3",features=["sink"]}
 anyhow="1"
@@ -61,14 +107,6 @@ required-features=["server"]
 name="szut-link-gui"
 path="src/bin/gui.rs"
 required-features=["gui"]
-
-[[test]]
-name="stack_probe"
-path="tools/test/stack_probe.rs"
-required-features=["client"]
-
-[dev-dependencies]
-smoltcp={version="0.12",default-features=false,features=["std","medium-ip","proto-ipv4","socket-tcp","socket-udp"]}
 
 [build-dependencies]
 resvg={version="0.49",default-features=false,optional=true}

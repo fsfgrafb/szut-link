@@ -882,15 +882,6 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "defmt"
-version = "0.3.101"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4deef977660e373c458df605a913d4ab121db0ccd18d1ad6976dff7d37cddb53"
-dependencies = [
- "defmt 1.2.0",
-]
-
-[[package]]
-name = "defmt"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4a0795ac740cb54d7b3775c9c17345f6aaecf884c01733b39d6017738e0e3e1"
@@ -1644,16 +1635,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
  "foldhash",
-]
-
-[[package]]
-name = "heapless"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bfb9eb618601c89945a70e254898da93b13be0388091d42117462b265bb3fad"
-dependencies = [
- "hash32",
- "stable_deref_trait",
 ]
 
 [[package]]
@@ -2836,7 +2817,7 @@ dependencies = [
  "etherparse",
  "futures",
  "rand 0.8.8",
- "smoltcp 0.14.0",
+ "smoltcp",
  "spin",
  "tokio",
  "tokio-util",
@@ -4469,20 +4450,6 @@ dependencies = [
 
 [[package]]
 name = "smoltcp"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dad095989c1533c1c266d9b1e8d70a1329dd3723c3edac6d03bbd67e7bf6f4bb"
-dependencies = [
- "bitflags 1.3.2",
- "byteorder",
- "cfg-if",
- "defmt 0.3.101",
- "heapless 0.8.0",
- "managed",
-]
-
-[[package]]
-name = "smoltcp"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f"
@@ -4490,8 +4457,8 @@ dependencies = [
  "bitflags 1.3.2",
  "byteorder",
  "cfg-if",
- "defmt 1.2.0",
- "heapless 0.9.4",
+ "defmt",
+ "heapless",
  "log",
  "managed",
 ]
@@ -4700,7 +4667,7 @@ dependencies = [
 
 [[package]]
 name = "szut-link"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -4719,11 +4686,9 @@ dependencies = [
  "reqwest",
  "resvg",
  "rpassword",
- "rustls",
  "serde",
  "serde_json",
  "slint",
- "smoltcp 0.12.0",
  "socket2",
  "tiny-skia 0.12.0",
  "tokio",

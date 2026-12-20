@@ -1,6 +1,6 @@
-//! Only lifecycle changes reach the writer. Never format or wait for I/O on
+//! Only flow changes and diagnostic summaries reach the writer. Never wait for I/O on
 //! the forwarding worker, even if the desktop or its log directory stalls.
-use super::{HashMap, SocketAddr, TCP, UDP};
+use super::{HashMap, SocketAddr, TCP, UDP, diagnostics::Report};
 use std::{
     fmt::Write as _,
     io::Write as _,
@@ -27,7 +27,10 @@ enum Change {
     Aborted,
 }
 
-struct Event(SystemTime, u8, SocketAddr, Change);
+enum Event {
+    Flow(SystemTime, u8, SocketAddr, Change),
+    Diagnostic(SystemTime, Report),
+}
 
 pub(super) struct Writer {
     tx: Option<mpsc::SyncSender<Event>>,
@@ -72,6 +75,18 @@ impl Writer {
             dropped: self.dropped.clone(),
         }
     }
+
+    pub fn diagnostic(&self, report: Report, exiting: bool) -> bool {
+        let event = Event::Diagnostic(SystemTime::now(), report);
+        if self.tx.as_ref().unwrap().try_send(event).is_ok() {
+            return true;
+        }
+        // A live session retains the counters and retries on the next tick.
+        if exiting {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        false
+    }
 }
 
 impl Drop for Writer {
@@ -111,7 +126,7 @@ impl Journal {
         if let Some(f) = self.flows.get_mut(&id)
             && f.pending.take().is_some()
         {
-            let event = Event(SystemTime::now(), f.protocol, f.target, Change::Open);
+            let event = Event::Flow(SystemTime::now(), f.protocol, f.target, Change::Open);
             self.emit(event);
         }
     }
@@ -130,7 +145,7 @@ impl Journal {
         } else {
             Change::Closed
         };
-        self.emit(Event(SystemTime::now(), f.protocol, f.target, state));
+        self.emit(Event::Flow(SystemTime::now(), f.protocol, f.target, state));
     }
 
     fn emit(&self, event: Event) {
@@ -154,24 +169,31 @@ fn write_batches(rx: mpsc::Receiver<Event>, dropped: &AtomicUsize, mut output: i
         let deadline = Instant::now() + Duration::from_millis(40);
         batch.clear();
         let mut next = Some(first);
-        while let Some(Event(at, proto, target, state)) = next {
+        while let Some(event) = next {
+            let at = match event {
+                Event::Flow(at, ..) | Event::Diagnostic(at, _) => at,
+            };
             let stamp = chrono::DateTime::<chrono::Local>::from(at);
-            let protocol = match proto {
-                TCP => "TCP",
-                UDP => "UDP",
-                _ => unreachable!("only TCP and UDP flows are tracked"),
-            };
-            let change = match state {
-                Change::Open => "建立",
-                Change::Closed => "断开",
-                Change::Failed => "连接失败",
-                Change::Aborted => "异常断开",
-            };
-            let _ = writeln!(
-                batch,
-                "{}  {protocol} {change} {target}",
-                stamp.format("%F %T")
-            );
+            let _ = write!(batch, "{}  ", stamp.format("%F %T"));
+            match event {
+                Event::Flow(_, proto, target, state) => {
+                    let protocol = match proto {
+                        TCP => "TCP",
+                        UDP => "UDP",
+                        _ => unreachable!("only TCP and UDP flows are tracked"),
+                    };
+                    let change = match state {
+                        Change::Open => "建立",
+                        Change::Closed => "断开",
+                        Change::Failed => "连接失败",
+                        Change::Aborted => "异常断开",
+                    };
+                    let _ = writeln!(batch, "{protocol} {change} {target}");
+                }
+                Event::Diagnostic(_, report) => {
+                    let _ = writeln!(batch, "{report}");
+                }
+            }
             if batch.len() >= 16384 || Instant::now() >= deadline {
                 break;
             }
@@ -193,18 +215,94 @@ fn write_batches(rx: mpsc::Receiver<Event>, dropped: &AtomicUsize, mut output: i
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Diagnostics, Drops};
     use super::*;
 
-    fn capture(limit: usize) -> (Journal, mpsc::Receiver<Event>) {
+    fn capture_writer(limit: usize) -> (Writer, mpsc::Receiver<Event>) {
         let (tx, rx) = mpsc::sync_channel(limit);
         (
-            Journal {
-                flows: HashMap::new(),
-                tx,
+            Writer {
+                tx: Some(tx),
                 dropped: Arc::default(),
+                finished: mpsc::channel().1,
             },
             rx,
         )
+    }
+
+    fn capture(limit: usize) -> (Journal, mpsc::Receiver<Event>) {
+        let (writer, rx) = capture_writer(limit);
+        (writer.session(), rx)
+    }
+
+    #[test]
+    fn queue_pressure_and_timer_lag_are_local_and_rate_limited() {
+        let (writer, rx) = capture_writer(4);
+        let drops = Drops::default();
+        let mut diag = Diagnostics::new(&writer, &drops);
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        diag.sample(at(0), at(0), true, false);
+        diag.sample(at(1) + Duration::from_millis(99), at(1), false, true);
+        assert!(rx.try_recv().is_err());
+        diag.sample(at(2), at(2), false, true);
+        let Event::Diagnostic(_, report) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(report.to_string().contains("接收队列"));
+        assert!(!report.to_string().contains("发送队列"));
+        assert!(!report.to_string().contains("调度"));
+
+        // A skipped tick is one local delay, not a new period for every missed tick.
+        diag.sample(at(5), at(3), true, false);
+        diag.sample(at(6) + Duration::from_millis(100), at(6), true, false);
+        drops.udp();
+        drops.icmp();
+        diag.sample(at(11), at(11), false, false);
+        assert!(rx.try_recv().is_err());
+        drops.udp();
+        diag.sample(at(12), at(12), false, false);
+        diag.sample(at(22), at(22), false, false);
+        drop(diag);
+        drop(writer);
+        let mut output = String::new();
+        write_batches(rx, &AtomicUsize::new(0), |s| output.push_str(s));
+        assert_eq!(output.matches("警告").count(), 1);
+        for text in ["2 个 UDP 包", "1 个 ICMP 请求", "发送队列", "2000 毫秒"] {
+            assert!(output.contains(text), "{output}");
+        }
+        assert!(!output.contains("接收队列"));
+    }
+
+    #[test]
+    fn diagnostics_retry_a_busy_writer_and_flush_on_disconnect() {
+        let (writer, rx) = capture_writer(1);
+        let start = Instant::now();
+        let drops = Drops::default();
+        let mut diag = Diagnostics::new(&writer, &drops);
+        drops.udp();
+        diag.sample(start, start, false, false);
+        // Fill the next reporting window while the previous summary is queued.
+        let later = start + Duration::from_secs(11);
+        drops.icmp();
+        diag.sample(later, later, false, false);
+        assert_eq!(writer.dropped.load(Ordering::Relaxed), 0);
+        rx.try_recv().unwrap();
+        drops.icmp();
+        let next = later + Duration::from_secs(1);
+        diag.sample(next, next, false, false);
+        let Event::Diagnostic(_, report) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(report.to_string().contains("2 个 ICMP 请求"));
+        assert!(!report.to_string().contains("UDP"));
+        drops.udp();
+        drop(diag);
+        let Event::Diagnostic(_, report) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(report.to_string().contains("1 个 UDP 包"));
+        assert!(!report.to_string().contains("ICMP"));
     }
 
     #[test]
@@ -233,7 +331,9 @@ mod tests {
                 Change::Open,
                 Change::Aborted,
             ] {
-                let Event(_, kind, addr, state) = rx.try_recv().unwrap();
+                let Event::Flow(_, kind, addr, state) = rx.try_recv().unwrap() else {
+                    panic!("unexpected diagnostic");
+                };
                 assert_eq!((kind, addr, state), (proto, target, change));
             }
             assert!(rx.try_recv().is_err());

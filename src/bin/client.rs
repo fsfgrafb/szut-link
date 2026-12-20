@@ -1,6 +1,7 @@
 #[cfg(feature = "webvpn")]
 #[path = "../auth/mod.rs"]
 mod auth;
+mod probe_worker;
 // Keep the multi-thread runtime: the CLI future and the worker run separately.
 // The CPU matrix varies the worker count via TOKIO_WORKER_THREADS.
 #[cfg_attr(feature = "bench-netns", tokio::main)]
@@ -31,7 +32,7 @@ async fn main() -> anyhow::Result<()> {
             "--exit-on-eof" => supervised = true,
             "--low-latency" => bail!("--low-latency was removed; start without it"),
             "--node" => explicit = Some(args.next().context("expected node")?),
-            "check" | "nodes" | "probe" | "probe-ui" => action = arg,
+            "check" | "nodes" | "probe" | "probe-worker" => action = arg,
             "-h" | "--help" => {
                 println!(
                     "szut-link [-c client.toml] [--node NAME] [check|nodes|probe]
@@ -82,6 +83,9 @@ WebVPN feature: [login [--wechat|--wecom]|logout] [--login EMAIL_OR_MOBILE]"
     if cfg.used_split() {
         eprintln!("mode = split has been retired; using one WebSocket");
     }
+    if action == "probe-worker" {
+        return probe_worker::run(&cfg, &dir).await;
+    }
     let previous = fs::read_to_string(&state).ok();
     let node = cfg.select(explicit.as_deref(), previous.as_deref())?;
     if action == "check" || action == "nodes" {
@@ -101,11 +105,7 @@ WebVPN feature: [login [--wechat|--wecom]|logout] [--login EMAIL_OR_MOBILE]"
     // Only the standalone CLI accepts a Cookie header. In supervised mode
     // stdin carries visibility and EOF only, never authentication data.
     #[cfg(feature = "webvpn")]
-    let header = if !supervised
-        && action != "probe-ui"
-        && node.via == client::Access::Webvpn
-        && identity.is_none()
-    {
+    let header = if !supervised && node.via == client::Access::Webvpn && identity.is_none() {
         auth::read_header()?
     } else {
         None
@@ -115,20 +115,13 @@ WebVPN feature: [login [--wechat|--wecom]|logout] [--login EMAIL_OR_MOBILE]"
         !supervised || identity.is_none(),
         "--login requires a standalone terminal"
     );
-    if matches!(action.as_str(), "probe" | "probe-ui") {
+    if action == "probe" {
         let measure = async {
             #[cfg(feature = "webvpn")]
             let cookie = if node.via == client::Access::Webvpn {
-                if action == "probe-ui" {
-                    // Renewal belongs to the GUI or tunnel. A short-lived probe
-                    // must not trigger a separate login or session refresh.
-                    let cached = fs::read_to_string(dir.join("webvpn.cookie"))?;
-                    szut_link::webvpn::Session::new(Some(&cached))?.cookie()?
-                } else {
-                    auth::Auth::open(&dir, identity, auth::Mode::Auto, header)
-                        .await?
-                        .cookie()?
-                }
+                auth::Auth::open(&dir, identity, auth::Mode::Auto, header)
+                    .await?
+                    .cookie()?
             } else {
                 anyhow::ensure!(identity.is_none(), "--login requires via = 'webvpn'");
                 String::new()

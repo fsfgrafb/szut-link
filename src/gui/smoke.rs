@@ -1,4 +1,5 @@
 //! Offline UI checks. Only entered by --smoke without --tun.
+#[cfg(feature = "gui-smoke")]
 use super::*;
 
 // An ordinary QR containing just the text "SZUT Link test".
@@ -9,7 +10,16 @@ pub(super) fn qr_fixture() -> String {
     format!("29 {bits}")
 }
 
+#[cfg(feature = "gui-smoke")]
 pub(super) fn offline(w: Desktop) -> Result<()> {
+    let preview_dir = env::var_os("SZUT_SMOKE_PREVIEW").map(PathBuf::from);
+    let save = |name: &str, pixels: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| -> Result<()> {
+        if let Some(dir) = &preview_dir {
+            let file = format!("{name}-{}-{}.rgba", pixels.width(), pixels.height());
+            fs::write(dir.join(file), pixels.as_bytes())?;
+        }
+        Ok(())
+    };
     w.show()?;
     // Smoke runs before winit enters its event loop. Apply the test DPI
     // here so snapshots and pointer checks use the requested scale.
@@ -55,15 +65,28 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let actions = seen.clone();
     w.on_action(move |name, i| actions.borrow_mut().push((name.to_string(), i)));
+    let hover = |x, y| {
+        w.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(x, y),
+        });
+        slint::platform::update_timers_and_animations();
+    };
     let click = |x, y| {
         let position = slint::LogicalPosition::new(x, y);
         let button = PointerEventButton::Left;
-        w.window()
-            .dispatch_event(WindowEvent::PointerMoved { position });
+        hover(x, y);
         w.window()
             .dispatch_event(WindowEvent::PointerPressed { position, button });
         w.window()
             .dispatch_event(WindowEvent::PointerReleased { position, button });
+    };
+    // The offline runner has no event loop. Start lazy bindings, then
+    // advance Slint before checking settled geometry or exporting a frame.
+    let settle = || -> Result<()> {
+        let _ = w.window().take_snapshot()?;
+        thread::sleep(Duration::from_millis(230));
+        slint::platform::update_timers_and_animations();
+        Ok(())
     };
     let _ = w.window().take_snapshot()?;
     click(80., 26.);
@@ -74,14 +97,51 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         .height
         - 30.;
     click(210., 212.);
+    let nav_start = w.window().take_snapshot()?;
+    hover(210., nav_y);
+    let _ = w.window().take_snapshot()?;
+    thread::sleep(Duration::from_millis(55));
+    slint::platform::update_timers_and_animations();
+    let nav_middle = w.window().take_snapshot()?;
+    settle()?;
+    let nav_end = w.window().take_snapshot()?;
+    let nav_top = nav_end.width() as usize * (nav_end.height() as usize * 500 / 560);
+    ensure!(
+        w.get_page() == 0
+            && nav_start.as_slice()[nav_top..] != nav_middle.as_slice()[nav_top..]
+            && nav_middle.as_slice()[nav_top..] != nav_end.as_slice()[nav_top..],
+        "悬停应移动高亮但不切页"
+    );
+    for gap in [277., 143.] {
+        click(gap, nav_y);
+        settle()?;
+        ensure!(
+            w.get_page() == 0
+                && w.window().take_snapshot()?.as_slice()[nav_top..]
+                    == nav_end.as_slice()[nav_top..],
+            "导航间隙触发回弹或切页"
+        );
+    }
+    hover(210., 476.);
+    settle()?;
+    ensure!(
+        w.window().take_snapshot()?.as_slice()[nav_top..] == nav_start.as_slice()[nav_top..],
+        "移出导航时高亮未归位"
+    );
     click(210., nav_y);
     ensure!(w.get_page() == 1, "日志页点击失败");
-    if let Some(folder) = env::var_os("SZUT_SMOKE_PREVIEW") {
+    hover(210., 476.);
+    settle()?;
+    ensure!(
+        w.window().take_snapshot()?.as_slice()[nav_top..] == nav_end.as_slice()[nav_top..],
+        "点击后高亮位置与悬停不一致"
+    );
+    if preview_dir.is_some() {
         let preview = RecentLogs::bind(&w);
         for (time, message) in [
             ("13:16:04", "客户端已启动"),
             ("13:16:05", "已是最新版本"),
-            ("13:17:52", "登录失败（请检查账号和验证码）"),
+            ("13:17:52", "登录失败，请检查账号和验证码"),
             ("13:18:21", "登录成功"),
             ("13:18:21", "正在连接主节点"),
             ("13:18:25", "已连接主节点"),
@@ -98,13 +158,9 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         }
         for (dark, name) in [(true, "logs-dark"), (false, "logs-light")] {
             w.invoke_apply_theme(dark);
+            settle()?;
             let pixels = w.window().take_snapshot()?;
-            let path = PathBuf::from(&folder).join(format!(
-                "{name}-{}-{}.rgba",
-                pixels.width(),
-                pixels.height()
-            ));
-            fs::write(path, pixels.as_bytes())?;
+            save(name, &pixels)?;
         }
     }
     let recent = RecentLogs::bind(&w);
@@ -173,16 +229,9 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     thread::sleep(Duration::from_millis(240));
     slint::platform::update_timers_and_animations();
     let right = w.window().take_snapshot()?;
-    if let Some(folder) = env::var_os("SZUT_SMOKE_PREVIEW") {
+    if preview_dir.is_some() {
         for (name, pixels) in [("logs-left", &left), ("logs-right", &right)] {
-            fs::write(
-                PathBuf::from(&folder).join(format!(
-                    "{name}-{}-{}.rgba",
-                    pixels.width(),
-                    pixels.height()
-                )),
-                pixels.as_bytes(),
-            )?;
+            save(name, pixels)?;
         }
     }
     ensure!(left.as_bytes() != right.as_bytes(), "日志无法水平滚动");
@@ -192,10 +241,16 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     click(358., 72.);
     click(345., nav_y);
     ensure!(w.get_page() == 2, "设置页点击失败");
-    let _ = w.window().take_snapshot()?;
-    click(275., 119.);
+    settle()?;
+    let theme_before = w.get_theme();
+    hover(275., 137.);
+    settle()?;
+    let theme_preview = w.window().take_snapshot()?;
+    save("theme-hover", &theme_preview)?;
+    ensure!(w.get_theme() == theme_before, "悬停改变了主题设置");
+    click(275., 137.);
     for i in 0..4 {
-        let y = 177.0 + 58.0 * i as f32;
+        let y = 211.0 + 58.0 * i as f32;
         let count = seen.borrow().len();
         click(60., y);
         click(210., y);
@@ -232,7 +287,8 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         "点击事件异常：{:?}",
         seen.borrow()
     );
-    if let Some(folder) = env::var_os("SZUT_SMOKE_PREVIEW") {
+    if preview_dir.is_some() {
+        w.window().dispatch_event(WindowEvent::PointerExited);
         w.set_page(0);
         w.invoke_apply_theme(true);
         w.set_current(Peer {
@@ -242,26 +298,28 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         w.set_enabled_now(true);
         w.set_link_state(LinkState::Connected);
         stats.preview(&w);
+        settle()?;
         let pixels = w.window().take_snapshot()?;
-        fs::write(
-            PathBuf::from(&folder).join(format!(
-                "chart-{}-{}.rgba",
-                pixels.width(),
-                pixels.height()
-            )),
-            pixels.as_bytes(),
-        )?;
+        save("chart", &pixels)?;
         w.set_page(2);
         for (theme, name) in [(0, "light"), (1, "dark")] {
             w.set_theme(theme);
             w.invoke_apply_theme(theme == 1);
+            settle()?;
             let pixels = w.window().take_snapshot()?;
-            let path = PathBuf::from(&folder).join(format!(
-                "{name}-{}-{}.rgba",
-                pixels.width(),
-                pixels.height()
-            ));
-            fs::write(path, pixels.as_bytes())?;
+            // The minimize glyph must finish changing with the window surface.
+            let width = pixels.width() as usize;
+            let px = |n: usize| n * width / 420;
+            let contrast = pixels
+                .as_slice()
+                .chunks_exact(width)
+                .skip(px(26))
+                .take(px(9))
+                .flat_map(|row| &row[px(330)..px(350)])
+                .filter(|p| if theme == 0 { p.g < 105 } else { p.g > 175 })
+                .count();
+            ensure!(contrast > 5, "{name} 主题切换后标题栏图标对比度不足");
+            save(name, &pixels)?;
         }
     }
     for page in [0, 1, 2] {
@@ -272,14 +330,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     w.set_page(0);
     let snapshot = |name: &str| -> Result<_> {
         let pixels = w.window().take_snapshot()?;
-        if let Some(folder) = env::var_os("SZUT_SMOKE_PREVIEW") {
-            let path = PathBuf::from(folder).join(format!(
-                "{name}-{}-{}.rgba",
-                pixels.width(),
-                pixels.height()
-            ));
-            fs::write(path, pixels.as_bytes())?;
-        }
+        save(name, &pixels)?;
         Ok(pixels)
     };
     // The picker floats above the power switch. An outside click dismisses
@@ -291,6 +342,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     w.set_current(primary.clone());
     w.set_enabled_now(false);
     w.set_link_state(LinkState::Idle);
+    settle()?;
     let idle = snapshot("power-idle")?;
     w.set_enabled_now(true);
     w.set_link_state(LinkState::Connecting);
@@ -344,7 +396,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     // A single row covers only the top of the switch. Its center and lower
     // half must stay in place while the popup is showing.
     let width = open.width() as usize;
-    let band = |y: usize| width * (open.height() as usize * y / 570);
+    let band = |y: usize| width * (open.height() as usize * y / 560);
     ensure!(
         open.as_slice()[band(205)..band(275)] == closed.as_slice()[band(205)..band(275)],
         "节点列表改变了开关位置或可见性"
@@ -373,6 +425,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         latency: 14,
     });
     click(210., 90.);
+    settle()?;
     let _ = snapshot("nodes")?;
     click(210., 272.);
     ensure!(
@@ -387,9 +440,10 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         text: slint::platform::Key::Escape.into(),
     });
     ensure!(!w.get_expanded(), "Esc 未关闭节点列表");
-    if env::var_os("SZUT_SMOKE_PREVIEW").is_some() {
+    if preview_dir.is_some() {
         w.invoke_apply_theme(false);
         stats.preview(&w);
+        settle()?;
         let _ = snapshot("chart-light")?;
         w.set_link_state(LinkState::Connecting);
         let _ = snapshot("power-light")?;
@@ -402,6 +456,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         position: slint::LogicalPosition::new(40., 300.),
     });
     w.set_scan_state(ScanState::Loading);
+    settle()?;
     let loading = snapshot("loading")?;
     thread::sleep(Duration::from_millis(160));
     slint::platform::update_timers_and_animations();
@@ -418,6 +473,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     let filled = snapshot("qr-size")?;
     ensure!(filled.as_bytes() != next.as_bytes(), "二维码未显示");
     w.set_scan_state(ScanState::Scanned);
+    settle()?;
     let scanned = snapshot("scanned")?;
     w.set_scan_state(ScanState::Verifying);
     let verifying = snapshot("verifying")?;
@@ -426,23 +482,30 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         "未区分扫码和确认登录"
     );
     let before = seen.borrow().len();
-    click(179., 457.);
+    click(179., 451.);
     click(210., 115.);
     ensure!(seen.borrow().len() == before, "验证中不应切换登录方式");
     w.set_scan_state(ScanState::Ready);
     ensure!(w.get_scan_provider() == 1, "默认扫码方式应为微信");
-    click(241., 457.);
-    click(210., 457.);
+    click(241., 451.);
+    click(210., 451.);
     click(125., 300.);
     ensure!(
         seen.borrow().len() == before,
         "重复选择、按钮间隙或二维码边缘误触"
     );
-    click(179., 457.);
+    click(179., 451.);
     w.set_scan_provider(0);
+    settle()?;
     let _ = snapshot("qr-wecom")?;
-    click(179., 457.);
-    click(241., 457.);
+    if preview_dir.is_some() {
+        w.invoke_apply_theme(false);
+        settle()?;
+        let _ = snapshot("qr-wecom-light")?;
+        w.invoke_apply_theme(true);
+    }
+    click(179., 451.);
+    click(241., 451.);
     ensure!(
         seen.borrow()[before..] == [("provider".into(), 0), ("provider".into(), 1)],
         "扫码方式切换无响应"
@@ -456,7 +519,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     slint::platform::update_timers_and_animations();
     let hovered = snapshot("qr-hover")?;
     ensure!(hovered.as_bytes() != filled.as_bytes(), "刷新图标未浮现");
-    click(210., 304.);
+    click(210., 292.);
     ensure!(
         seen.borrow().last() == Some(&("refresh-qr".into(), 0)),
         "刷新按钮无响应"
@@ -473,7 +536,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         !w.get_expanded() && seen.borrow().last() == Some(&("node".into(), 0)),
         "登录时无法选择直连节点"
     );
-    click(210., 318.);
+    click(210., 312.);
     ensure!(
         seen.borrow().last() == Some(&("refresh-qr".into(), 0)),
         "混合节点刷新按钮无响应"
@@ -484,12 +547,13 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     let login_preview = |form: &str| -> Result<()> {
         for (dark, theme) in [(false, "light"), (true, "dark")] {
             w.invoke_apply_theme(dark);
+            settle()?;
             let pixels = snapshot(&format!("{form}-{theme}"))?;
             let width = pixels.width() as usize;
             let px = |n: usize| n * width / 420;
             // Ignore the outline, cursor and clear button. Both a value
             // and its placeholder must contrast with the field surface.
-            for top in [200, 266, 332]
+            for top in [196, 262, 328]
                 .into_iter()
                 .take(if w.get_secret() { 3 } else { 2 })
             {
@@ -567,6 +631,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         "完整表单无法提交"
     );
     w.set_auth_busy(true);
+    settle()?;
     let _ = snapshot("login-pending")?;
     click(210., 367.);
     enter();
@@ -584,21 +649,57 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     w.set_account("demo@example.invalid".into());
     w.set_answer("123456".into());
     login_preview("email")?;
+    // Change the shared editor's contents only after the outgoing form exits.
+    let before = seen.borrow().len();
+    click(210., 115.);
+    let _ = snapshot("email-exit-start")?;
+    ensure!(seen.borrow().len() == before, "退出动画前切换了登录表单");
+    thread::sleep(Duration::from_millis(45));
+    slint::platform::update_timers_and_animations();
+    let _ = snapshot("email-exit")?;
+    thread::sleep(Duration::from_millis(60));
+    slint::platform::update_timers_and_animations();
+    ensure!(
+        seen.borrow()[before..] == [("tab".into(), 1)],
+        "移出后未切换到手机登录"
+    );
+    w.set_tab(1);
+    w.set_account("10000000000".into());
+    settle()?;
+    click(330., 115.);
+    settle()?;
+    ensure!(
+        seen.borrow().last() == Some(&("tab".into(), 2)),
+        "未切回邮箱登录"
+    );
+    w.set_tab(2);
+    w.set_account("demo@example.invalid".into());
+    settle()?;
+    // Retarget before the midpoint. No delayed tab operation may survive.
+    let before = seen.borrow().len();
+    click(210., 115.);
+    click(330., 115.);
+    settle()?;
+    ensure!(
+        seen.borrow()[before..].iter().all(|(_, tab)| *tab == 2),
+        "快速改选后仍切换到旧目标"
+    );
     // Hit areas must leave both visual gaps inactive, including on hover.
     let before = seen.borrow().len();
-    for x in [90., 150., 210., 270., 330.] {
+    for x in [90., 150., 270., 330.] {
         click(x, 115.);
     }
     ensure!(
-        seen.borrow()[before..] == [("tab".into(), 0), ("tab".into(), 1), ("tab".into(), 2)],
+        seen.borrow()[before..] == [("tab".into(), 0), ("tab".into(), 2)],
         "登录方式按钮或间距点击异常"
     );
-    if env::var_os("SZUT_SMOKE_PREVIEW").is_some() {
+    if preview_dir.is_some() {
         w.window().dispatch_event(WindowEvent::PointerMoved {
             position: slint::LogicalPosition::new(210., 115.),
         });
         for (dark, name) in [(false, "tabs-light"), (true, "tabs-dark")] {
             w.invoke_apply_theme(dark);
+            settle()?;
             let _ = snapshot(name)?;
         }
         w.window().dispatch_event(WindowEvent::PointerExited);

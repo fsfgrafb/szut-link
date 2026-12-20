@@ -4,22 +4,30 @@
 
 - 在隔离网络中验证 TCP 双向半关闭、慢读隔离、UDP 突发与分片、Ping、动态路由和多客户端并发。
 - 重启或暂停节点，检查故障检测、重连和恢复。退出后检查 TUN 和临时路由已回收。
-- 分开记录模拟、直连和 WebVPN 实测结果。分享日志前移除账号、凭据、二维码和实际网络地址。
+- 分开记录模拟、直连和 WebVPN 实测结果。分享日志或截图前移除账号、凭据、二维码和实际网络地址。
 
 ### UDP 往返延迟
 
-确认测试节点在 `192.0.2.111:35001` 提供 UDP 原样回显且测试 /32 走隧道后，执行 `python tools/test/udp_latency.py`。每次发送 128 字节，目标间隔 20 ms，共 3000 次。最多等待 250 ms，超时计入失败。连续前五次无响应则提前退出。分位数仅统计匹配的回复。游戏基线与并发传输分开记录。
+在隔离网络中为脚本指定的测试地址 `192.0.2.111:35001` 配置 UDP 回显，确认该 /32 走隧道后运行 `python tools/test/udp_latency.py`。脚本按 20 ms 的目标间隔发送 3000 个 128 字节数据报。超时 250 ms 计为失败，前五次均无响应则提前退出。分位数仅统计匹配的回复。分别记录空闲和并发传输时的结果。
 
 ## 客户端回归
 
-- 节点通过 `client.toml` 管理。检查配置中有多个节点、删掉上次使用的节点、节点列表为空时的启动和选择行为。
-- Windows 在仓库根目录运行 `cargo build --release --locked --features gui` 和 `./tools/build/windows.ps1`。普通用户运行 `python tools/test/windows_smoke.py --probe-only` 验证回环握手。无其他隧道的管理员测试机安装 `websockets==15.0.1` 后可去掉参数，使用本机回声节点验证 Wintun 的 TCP/UDP 流量及临时 /32 路由的创建、回收。
-- 运行 `cargo test --features gui --lib webvpn::`，使用离线样本和本机模拟服务验证认证、扫码状态和续期。
-- Windows 运行 `dist/windows/szut-link-gui.exe --smoke`，在 100%、125%、150% 缩放下检查登录、二维码、日志和设置交互。需要实际网卡时，从管理员终端运行 `--smoke --tun`。
-- 在启用 UAC 提示的环境中，普通权限双击应只请求一次授权。取消时检查登录和续期，再点击电源按钮或托盘中的“开启转发”。同意后应只保留一个窗口并开启转发。分别验证 `--autostart` 和 `--updated` 在授权后仍然生效。
-- 运行 `python tools/test/portable.py target/release`，验证首次配置、保持管道打开时票据缺失及无效的处理、独立测速总时限。
-- 运行 `powershell.exe -NoProfile -File tools/test/update.ps1`，用临时签名包验证正常安装、标记被锁定、文件替换失败和新版进程提前退出后的回退。真机另测资源管理器重启后的托盘恢复、自启动开关和路由全部冲突时的提示。
-- 真机检查登录后能否通过 `probe`、跨续期保持连接、切换 Wi-Fi 后更新路由，以及游戏联机与网页访问。
+在 Windows 仓库根目录运行以下 PowerShell 命令。先打包正式版，再将验收程序放到同一目录，确保发布压缩包只包含正式版。
+
+```powershell
+cargo build --release --locked
+cargo build --release --locked --no-default-features --features gui --bin szut-link-gui
+./tools/build/windows.ps1
+cargo build --locked --no-default-features --features gui-smoke --bin szut-link-gui
+Copy-Item target/debug/szut-link-gui.exe dist/windows/szut-link-smoke.exe
+```
+
+- 普通用户运行 `python tools/test/windows_smoke.py --probe-only`，检查回环握手、测速进程复用、并发、取消和超时恢复。无其他隧道的管理员测试机安装 `websockets==15.0.1` 后可去掉参数，验证 Wintun 的 TCP/UDP 流量和临时路由回收。
+- 运行 `cargo test --locked --features gui --lib webvpn::`，用离线样本和本机模拟服务检查登录与续期。
+- 运行 `dist/windows/szut-link-smoke.exe --smoke`，在 100%、125%、150% 缩放下检查登录、节点选择、日志和设置。验证多节点、上次节点已删除和空列表三种配置。使用实际网卡时，从管理员终端运行 `--smoke --tun`。
+- 运行 `python tools/test/portable.py target/release` 检查首次配置、登录状态异常和测速超时。运行 `powershell.exe -NoProfile -File tools/test/update.ps1` 检查安装和失败回退。
+- 真机检查取消授权后能否登录、再次授权后能否单实例开启转发。覆盖手动启动、开机自启、更新重启和托盘恢复。
+- 在授权的测试网络中，验证 `probe`、跨续期连接、网络切换后的路由更新和路由全部冲突时的提示。
 
 ## 快速回归
 
@@ -34,7 +42,7 @@ tools="$PWD/tools/test"
 (cd target/release && bash "$tools/netns.sh")
 ```
 
-也可用已安装的客户端和服务端，将 `target/release` 替换为二者所在的目录。CI 同时检查服务端独立构建、安装包校验和、短时长测和 WebSocket 回声压力。
+使用已安装的客户端和服务端时，将 `target/release` 替换为二者所在的目录。
 
 ## 24 小时直连长测
 
@@ -47,7 +55,6 @@ cd "$HOME/soak" || exit 1
 nohup python3 soak.py </dev/null >>worker.log 2>&1 &
 ```
 
-- 每秒检查 TCP，UDP 每秒 5 次，HTTP 每 30 秒校验 64 KiB。查看 status.json 和 history.jsonl，异常查 worker.log。
-- 本机运行 `python tools/test/soak_monitor.py lab soak`。将 lab 换成 SSH 别名，第二个参数是远端家目录下的相对路径。关闭窗口不影响测试。
-- 远端在测试目录用 `touch pause` 暂停，`rm -f -- pause` 继续。进程退出后在原目录重跑 nohup 那行。更换二进制必须另建目录。
-- seconds 为累计有效秒数。只有 event 为 finished、failures 为 0 且 longest 至少 86400 才算连续 24 小时通过。暂停或重启会切断连续段，续跑只保留累计进度。
+- 查看 `status.json` 和 `history.jsonl`，异常时检查 `worker.log`。远程查看可用 `python tools/test/soak_monitor.py <SSH别名> soak`，第二个参数是相对用户主目录的路径。
+- 在测试目录创建 `pause` 文件可暂停，删除后继续。进程退出后可在原目录重新运行上述 `nohup` 命令。更换二进制需另建目录。
+- 仅当 `event` 为 `finished`、`failures` 为 0 且 `longest` 至少 86400 秒时通过。暂停或重启会中断连续计时，`seconds` 仅表示累计有效秒数。

@@ -3,8 +3,6 @@ pub mod config;
 pub mod logging;
 #[cfg(feature = "network")]
 mod network;
-#[cfg(any(feature = "client", feature = "gui"))]
-pub mod routes;
 #[cfg(feature = "client")]
 pub use network::client;
 #[cfg(feature = "server")]

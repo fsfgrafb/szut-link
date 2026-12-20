@@ -60,11 +60,17 @@ with tempfile.TemporaryDirectory() as tmp:
         (work / filename).write_text(custom)
         assert marker in check(binary, "-c", filename)
         assert not config.exists()
-        assert marker not in check(binary)
+        defaults = check(binary)
+        assert marker not in defaults
         assert config.is_file()
         if name == "szut-link":
-            if os.name == "nt":
-                assert "via = 'webvpn'" in config.read_text(encoding="utf-8")
+            assert [line.split() for line in defaults.splitlines()[1:]] == [
+                ["*", "主节点", "10.18.47.77"],
+                ["备用节点", "10.18.47.67"],
+            ], defaults
+            assert "* 备用节点 10.18.47.67" in check(binary, "--node", "备用节点")
+            webvpn_nodes = config.read_text(encoding="utf-8").count("via = 'webvpn'")
+            assert webvpn_nodes == (2 if os.name == "nt" else 0)
             supervised(binary, config)
             probe_deadline(binary, config)
         config.write_text(custom)

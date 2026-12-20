@@ -29,13 +29,13 @@ pub(super) fn reset_challenge(w: &Desktop) {
     w.set_qr(Default::default());
 }
 
-// Order matches the scan buttons in app.slint.
-pub(super) fn scan_command(provider: usize) -> Option<&'static str> {
-    match provider {
-        0 => Some("wecom-ui"),
-        1 => Some("wechat-ui"),
-        _ => None,
-    }
+// The UI uses button indices, but persist names so reordering is safe.
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+enum ScanProvider {
+    WeCom,
+    #[default]
+    #[serde(other)]
+    WeChat,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -57,11 +57,12 @@ impl Method {
     }
 }
 
-// Only account identifiers belong here. Challenge responses never enter this struct.
+// Store choices and account identifiers only, never challenge responses.
 #[derive(Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub(super) struct LoginPrefs {
     pub method: Method,
+    provider: ScanProvider,
     phone: String,
     email: String,
 }
@@ -83,6 +84,26 @@ impl LoginPrefs {
         fs::write(&tmp, sealed)?;
         fs::rename(tmp, dir.join("login.dat"))?;
         Ok(())
+    }
+
+    pub fn select_provider(&mut self, index: usize) -> bool {
+        let next = match index {
+            0 => ScanProvider::WeCom,
+            1 => ScanProvider::WeChat,
+            _ => return false,
+        };
+        if self.provider == next {
+            return false;
+        }
+        self.provider = next;
+        true
+    }
+
+    pub fn scan_command(&self) -> &'static str {
+        match self.provider {
+            ScanProvider::WeCom => "wecom-ui",
+            ScanProvider::WeChat => "wechat-ui",
+        }
     }
 
     // Capture the outgoing field before changing the selected tab. Clearing
@@ -120,6 +141,7 @@ impl LoginPrefs {
 
     pub fn prefill(&self, w: &Desktop) {
         w.set_tab(self.method as i32);
+        w.set_scan_provider(self.provider as i32);
         w.set_account(
             match self.method {
                 Method::Phone => self.phone.as_str(),
@@ -195,6 +217,16 @@ mod tests {
     }
 
     #[test]
+    fn old_or_unknown_scan_provider_defaults_to_wechat() -> Result<()> {
+        for extra in ["", "provider = 'unknown'"] {
+            let prefs: LoginPrefs = toml::from_str(&format!("method = 'Phone'\n{extra}"))?;
+            assert!(prefs.method == Method::Phone);
+            assert_eq!(prefs.scan_command(), "wechat-ui");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn encrypted_preferences_survive_restart() -> Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "szut-login-test-{}-{}",
@@ -203,6 +235,10 @@ mod tests {
         ));
         fs::create_dir(&dir)?;
         let mut prefs = LoginPrefs::load(&dir)?;
+        assert_eq!(prefs.scan_command(), "wechat-ui");
+        assert!(prefs.select_provider(0));
+        assert!(!prefs.select_provider(0));
+        assert!(!prefs.select_provider(usize::MAX));
         prefs.select(Method::Phone, "");
         prefs.select(Method::Email, "10000000000");
         prefs.save(&dir)?;
@@ -212,7 +248,12 @@ mod tests {
         let bytes = fs::read(&path)?;
         let raw = String::from_utf8_lossy(&bytes);
         assert!(!raw.contains("10000000000") && !raw.contains("user@example.invalid"));
-        assert!(LoginPrefs::load(&dir)? == prefs);
+        let mut restored = LoginPrefs::load(&dir)?;
+        assert!(restored == prefs);
+        assert_eq!(restored.scan_command(), "wecom-ui");
+        assert!(restored.select_provider(1));
+        restored.save(&dir)?;
+        assert_eq!(LoginPrefs::load(&dir)?.scan_command(), "wechat-ui");
         fs::write(&path, b"invalid")?;
         assert!(LoginPrefs::load(&dir).is_err());
         fs::remove_file(path)?;

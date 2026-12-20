@@ -103,20 +103,3 @@ impl Commands {
         }
     }
 }
-
-#[cfg(feature = "client")]
-#[derive(Default)]
-pub(super) struct DatagramLoss(u32);
-
-#[cfg(feature = "client")]
-impl DatagramLoss {
-    pub fn dropped(&mut self) {
-        self.0 = self.0.saturating_add(1);
-        if self.0.is_power_of_two() {
-            crate::logging::log(&format!(
-                "UDP output queue full, dropped {} datagrams",
-                self.0
-            ));
-        }
-    }
-}

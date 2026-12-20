@@ -31,17 +31,25 @@ const NONE: usize = usize::MAX;
 #[cfg(test)]
 pub(super) mod tests;
 
+// The build script rasterizes the same SVGs as the desktop at 4x menu size.
+type Icon = &'static [u8; 68 * 68];
+macro_rules! icon {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".alpha"))
+    };
+}
+
 struct Row {
     title: Vec<u16>,
-    glyph: u16,
+    icon: Option<Icon>,
     disabled: bool,
 }
 
 impl Row {
-    fn new(title: &str, glyph: u16, disabled: bool) -> Self {
+    fn new(title: &str, icon: Option<Icon>, disabled: bool) -> Self {
         Self {
             title: title.encode_utf16().chain([0]).collect(),
-            glyph,
+            icon,
             disabled,
         }
     }
@@ -139,8 +147,6 @@ struct Menu {
     nodes: Panel,
     dpi: i32,
     text: HFONT,
-    icons: HFONT,
-    chevron: HFONT,
     background: COLORREF,
     ink: COLORREF,
     muted: COLORREF,
@@ -156,8 +162,7 @@ fn rgb(c: slint::Color) -> COLORREF {
     u32::from_le_bytes([c.red(), c.green(), c.blue(), 0])
 }
 
-// The build script rasterizes the same SVGs used by the bottom navigation.
-fn paint_icon(dc: HDC, icon: &[u8; 68 * 68], x: i32, y: i32, side: i32, ink: u32, bg: u32) {
+fn paint_icon(dc: HDC, icon: Icon, x: i32, y: i32, side: i32, ink: u32, bg: u32) {
     let mut pixels = Vec::with_capacity(icon.len());
     for &alpha in icon {
         let a = u32::from(alpha);
@@ -215,20 +220,20 @@ impl Menu {
     ) -> Option<Self> {
         let px = |n: i32| (n * dpi + 48) / 96;
         let rows = vec![
-            Row::new("首页", 0, false),
+            Row::new("首页", Some(icon!("home")), false),
             Row::new(
                 if enabled {
                     "关闭转发"
                 } else {
                     "开启转发"
                 },
-                0xe7e8,
+                Some(icon!("power")),
                 w.get_login() || peers.is_empty(),
             ),
-            Row::new("切换节点", 0xe968, peers.is_empty()),
-            Row::new("日志", 0, false),
-            Row::new("设置", 0, false),
-            Row::new("退出", 0xe8bb, false),
+            Row::new("切换节点", Some(icon!("node")), peers.is_empty()),
+            Row::new("日志", Some(icon!("logs")), false),
+            Row::new("设置", Some(icon!("settings")), false),
+            Row::new("退出", Some(icon!("exit")), false),
         ];
         let height = px(6) * 2 + px(34) * 6 + px(9);
         let width = px(172);
@@ -255,12 +260,12 @@ impl Menu {
         let rows = peers
             .iter()
             .enumerate()
-            .map(|(i, p)| Row::new(&p.label, if current == i { 0xe73e } else { 0 }, false))
+            .map(|(i, p)| Row::new(&p.label, (current == i).then_some(icon!("check")), false))
             .collect();
         let nodes = Panel::new(rows, position(work, x, y, width, height), capacity, true)?;
-        let font = |size, face| unsafe {
+        let text = unsafe {
             CreateFontW(
-                -px(size),
+                -px(14),
                 0,
                 0,
                 0,
@@ -273,7 +278,7 @@ impl Menu {
                 0,
                 CLEARTYPE_QUALITY.into(),
                 0,
-                face,
+                w!("Microsoft YaHei UI"),
             )
         };
         let mut motion = 1i32;
@@ -284,10 +289,8 @@ impl Menu {
             main,
             nodes,
             dpi,
-            text: font(14, w!("Microsoft YaHei UI")),
-            icons: font(14, w!("Segoe MDL2 Assets")),
-            chevron: font(9, w!("Segoe MDL2 Assets")),
-            background: rgb(w.get_panel()),
+            text,
+            background: rgb(w.get_panel_base()),
             ink: rgb(w.get_ink()),
             muted: rgb(w.get_muted()),
             accent: rgb(w.get_accent()),
@@ -363,6 +366,7 @@ impl Menu {
                 brush,
             );
             SetBkMode(dc, TRANSPARENT as i32);
+            SelectObject(dc, self.text);
             for (slot, row) in p
                 .rows
                 .iter()
@@ -395,53 +399,16 @@ impl Menu {
                     SetDCBrushColor(dc, self.soft);
                     FillRect(dc, &r, brush);
                 }
-                SelectObject(dc, self.icons);
-                SetTextColor(dc, if child { self.accent } else { self.muted });
-                if !child && row.glyph == 0 {
-                    let icon = match slot {
-                        0 => include_bytes!(concat!(env!("OUT_DIR"), "/home.alpha")),
-                        3 => include_bytes!(concat!(env!("OUT_DIR"), "/logs.alpha")),
-                        _ => include_bytes!(concat!(env!("OUT_DIR"), "/settings.alpha")),
-                    };
-                    paint_icon(
-                        dc,
-                        icon,
-                        px(21),
-                        top + px(17),
-                        px(17),
-                        self.muted,
-                        if hover { self.soft } else { self.background },
-                    );
-                } else if row.glyph != 0 {
-                    let mut icon = RECT {
-                        left: px(9),
-                        right: px(33),
-                        ..r
-                    };
-                    DrawTextW(
-                        dc,
-                        &row.glyph,
-                        1,
-                        &mut icon,
-                        DT_SINGLELINE | DT_CENTER | DT_VCENTER,
-                    );
+                let bg = if hover { self.soft } else { self.background };
+                let ink = if child { self.accent } else { self.muted };
+                let middle = top + px(17);
+                if let Some(icon) = row.icon {
+                    paint_icon(dc, icon, px(21), middle, px(17), ink, bg);
                 }
                 if !child && slot == SWITCH && !row.disabled {
-                    SelectObject(dc, self.chevron);
-                    let mut arrow = RECT {
-                        left: width - px(32),
-                        right: width - px(8),
-                        ..r
-                    };
-                    DrawTextW(
-                        dc,
-                        &0xe76cu16,
-                        1,
-                        &mut arrow,
-                        DT_SINGLELINE | DT_CENTER | DT_VCENTER,
-                    );
+                    let x = width - px(20);
+                    paint_icon(dc, icon!("chevron"), x, middle, px(17), ink, bg);
                 }
-                SelectObject(dc, self.text);
                 SetTextColor(dc, if row.disabled { self.muted } else { self.ink });
                 r.left = px(38);
                 r.right -= px(if child { 12 } else { 32 });
@@ -617,8 +584,6 @@ impl Menu {
 impl Drop for Menu {
     fn drop(&mut self) {
         unsafe {
-            DeleteObject(self.icons);
-            DeleteObject(self.chevron);
             DeleteObject(self.text);
         }
     }

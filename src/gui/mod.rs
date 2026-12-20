@@ -5,6 +5,7 @@ mod logs;
 mod platform;
 mod probes;
 mod process;
+#[cfg(any(test, feature = "gui-smoke"))]
 mod smoke;
 mod stats;
 mod tray_menu;
@@ -13,6 +14,7 @@ use anyhow::{Context, Result, ensure};
 use config::Config;
 use login::{LoginPrefs, Method};
 use logs::{RecentLogs, SessionLog};
+use probes::{MEASURING, ProbeState, TIMED_OUT, UNMEASURED};
 use process::{Mode, Msg, Task, cli};
 use slint::{ComponentHandle, Model};
 use stats::{Stats, model};
@@ -30,84 +32,12 @@ use std::{
 };
 slint::slint! { #[edition = "1.19"] export { ChartTick, CodeState, Desktop, LinkState, LogEntry, LogTone, Peer, ScanState } from "app.slint"; }
 
-// NodeRow only animates while an initial measurement is outstanding.
-const NO_DIRECT_PROBE: i32 = -5;
-const PROBE_FAILED: i32 = -4;
-const UNMEASURED: i32 = -3;
-const TIMED_OUT: i32 = -2;
-const MEASURING: i32 = -1;
-
-enum Event {
-    Update(String),
-}
 #[derive(Clone, Copy)]
 enum SignOut {
     Manual,
     Expired,
     Invalid,
 }
-#[derive(Default, Clone)]
-struct ProbeState {
-    started: Option<Instant>,
-    next: Option<Instant>,
-}
-
-impl ProbeState {
-    fn begin(&mut self, selected: bool, opening: bool, now: Instant) -> bool {
-        if self.started.is_some()
-            || (!selected && !opening)
-            || (selected && self.next.is_some_and(|due| now < due))
-        {
-            return false;
-        }
-        self.started = Some(now);
-        self.next = None;
-        true
-    }
-
-    fn measured(&mut self, now: Instant, interval_secs: u64) {
-        self.next = now.checked_add(Duration::from_secs(interval_secs));
-    }
-
-    fn finish(&mut self, started: Instant, now: Instant, interval_secs: u64) -> bool {
-        // Discard a reply from a previous login or a superseded tunnel.
-        if self.started != Some(started) {
-            return false;
-        }
-        self.started = None;
-        // Ignore a superseded result within the current refresh period.
-        if self.next.is_some_and(|due| now < due) {
-            return false;
-        }
-        self.measured(now, interval_secs);
-        true
-    }
-}
-
-fn probe_result(out: std::io::Result<std::process::Output>) -> i32 {
-    let Ok(out) = out else { return PROBE_FAILED };
-    if out.status.success() {
-        return String::from_utf8_lossy(&out.stdout)
-            .rsplit_once("RTT ")
-            .and_then(|(_, rtt)| rtt.split_whitespace().next())
-            .and_then(|rtt| rtt.parse::<f64>().ok())
-            .filter(|rtt| rtt.is_finite() && *rtt >= 0.0)
-            .map_or(PROBE_FAILED, |rtt| rtt.round() as i32);
-    }
-    let error = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-    if error.contains("direct probe would use active tunnel") {
-        NO_DIRECT_PROBE
-    } else if error.split_whitespace().any(|word| word == "timeout")
-        || ["timed out", "deadline has elapsed", "os error 10060"]
-            .iter()
-            .any(|msg| error.contains(msg))
-    {
-        TIMED_OUT
-    } else {
-        PROBE_FAILED
-    }
-}
-
 const NEED_ADMIN: &str = "未获得管理员权限，转发已暂停";
 
 struct App {
@@ -141,8 +71,8 @@ struct App {
     probe_pool: probes::Pool,
     probe_config_stale: bool,
     peers: Vec<Peer>,
-    tx: mpsc::Sender<Event>,
-    rx: mpsc::Receiver<Event>,
+    update_tx: mpsc::Sender<String>,
+    updates: mpsc::Receiver<String>,
     tray: Option<platform::Tray>,
     visible: bool,
     monitor_active: bool,
@@ -151,17 +81,7 @@ struct App {
 }
 impl App {
     fn init(w: &Desktop, smoke: bool) -> Result<Self> {
-        let state = env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(
-                    env::var_os("HOME")
-                        .or_else(|| env::var_os("USERPROFILE"))
-                        .unwrap_or_default(),
-                )
-                .join(".local/state")
-            })
-            .join("szut-link");
+        let state = szut_link::config::state_dir("szut-link");
         fs::create_dir_all(&state)?;
         let path = if smoke {
             env::current_dir()?.join("config.toml")
@@ -218,7 +138,7 @@ impl App {
                 latency: UNMEASURED,
             })
             .collect::<Vec<_>>();
-        let (tx, rx) = mpsc::channel();
+        let (update_tx, updates) = mpsc::channel();
         let mut app = Self {
             cfg,
             index,
@@ -250,8 +170,8 @@ impl App {
             probe_pool: probes::Pool::default(),
             probe_config_stale: false,
             peers,
-            tx,
-            rx,
+            update_tx,
+            updates,
             tray: None,
             visible: true,
             monitor_active: false,
@@ -325,7 +245,7 @@ impl App {
         self.tunnel_delay = Some(state);
         let msg = match state {
             TIMED_OUT => "隧道探测超时".to_owned(),
-            1 => format!("隧道延迟偏高（{ms} ms）"),
+            1 => format!("隧道延迟偏高，{ms} ms"),
             _ if old.is_some() => "隧道延迟已恢复".to_owned(),
             _ => return,
         };
@@ -409,7 +329,7 @@ impl App {
         self.verify_retry_secs = 0;
         w.set_link_state(LinkState::Idle);
         w.invoke_close_nodes();
-        self.probe_pool.cancel(|_| true);
+        self.probe_pool.cancel(None);
         self.probes.fill(ProbeState::default());
         for i in 0..self.peers.len() {
             self.latency(w, i, UNMEASURED);
@@ -436,16 +356,17 @@ impl App {
         Ok(())
     }
     fn remember_login(&mut self, w: &Desktop, method: Method) {
-        if w.get_login()
-            && self.login_prefs.select(method, &w.get_account())
-            && self.login_prefs.save(&self.state).is_err()
-        {
+        if w.get_login() && self.login_prefs.select(method, &w.get_account()) {
+            self.save_login_prefs(w);
+        }
+    }
+    fn save_login_prefs(&mut self, w: &Desktop) {
+        if self.login_prefs.save(&self.state).is_err() {
             self.log(w, "无法保存登录偏好");
         }
     }
     fn launch_scan(&mut self, w: &Desktop) -> Result<()> {
-        let action = login::scan_command(w.get_scan_provider() as usize).context("未知扫码方式")?;
-        self.launch(Mode::Scan, action)
+        self.launch(Mode::Scan, self.login_prefs.scan_command())
             .inspect_err(|_| w.set_scan_state(ScanState::Ended))
     }
     fn launch_refresh(&mut self) -> Result<()> {
@@ -543,87 +464,6 @@ impl App {
         }
         self.start(w)
     }
-    fn probe(&mut self, w: &Desktop, opening: bool) {
-        if self.exit
-            || self.signing_out.is_some()
-            || self.probe_config_stale
-            || (!opening && (w.get_login() || !self.visible || w.window().is_minimized()))
-        {
-            return;
-        }
-        let mut checked = false;
-        let range = if opening {
-            0..self.peers.len()
-        } else {
-            self.index..(self.index + 1).min(self.peers.len())
-        };
-        for i in range {
-            if self.cfg.settings.nodes[i].via == config::Access::Webvpn && !self.session {
-                continue;
-            }
-            let selected = i == self.index;
-            let started = Instant::now();
-            if !self.probes[i].begin(selected, opening, started) {
-                continue;
-            }
-            if !checked {
-                if let Err(err) = self.cfg.check_current() {
-                    self.probe_config_stale = true;
-                    self.probe_pool.cancel(|_| true);
-                    self.probes.fill(ProbeState::default());
-                    for j in 0..self.peers.len() {
-                        if self.peers[j].latency == MEASURING || j == i {
-                            self.latency(w, j, PROBE_FAILED);
-                        }
-                    }
-                    self.log(w, &err.to_string());
-                    return;
-                }
-                checked = true;
-            }
-            if !selected || self.peers[i].latency < 0 {
-                self.latency(w, i, MEASURING);
-            }
-            self.probe_pool.queue(i, started, selected);
-        }
-    }
-    fn poll_probes(&mut self, w: &Desktop) {
-        if self.probe_pool.idle() {
-            return;
-        }
-        let hidden = !self.visible || w.window().is_minimized();
-        if hidden || !w.get_expanded() {
-            for (i, started) in self.probe_pool.cancel(|i| hidden || i != self.index) {
-                if self.probes[i].started == Some(started) {
-                    self.probes[i].started = None;
-                    if self.peers[i].latency == MEASURING {
-                        self.latency(w, i, UNMEASURED);
-                    }
-                }
-            }
-        }
-        for (i, started, ms) in self.probe_pool.poll(&self.cfg) {
-            if self.probes[i].finish(
-                started,
-                Instant::now(),
-                self.cfg.settings.probe_interval_secs,
-            ) && (!w.get_login() || self.cfg.settings.nodes[i].via == config::Access::Direct)
-            {
-                self.latency(w, i, ms);
-            }
-        }
-    }
-    fn latency(&mut self, w: &Desktop, i: usize, ms: i32) {
-        if self.peers[i].latency == ms {
-            return;
-        }
-        self.peers[i].latency = ms;
-        w.get_peers().set_row_data(i, self.peers[i].clone());
-        if i == self.index {
-            w.set_current(self.peers[i].clone());
-        }
-    }
-
     fn set_autostart(
         &mut self,
         enabled: bool,
@@ -778,23 +618,22 @@ impl App {
             "tab" | "provider" | "refresh-qr"
                 if w.get_login() && w.get_scan_state() != ScanState::Verifying =>
             {
-                let next = match a {
-                    "tab" if w.get_tab() != i as i32 => Method::from_tab(i)?,
-                    "provider"
-                        if w.get_tab() == 0
-                            && w.get_scan_provider() != i as i32
-                            && login::scan_command(i).is_some() =>
-                    {
-                        w.set_scan_provider(i as i32);
-                        Method::Scan
+                match a {
+                    "tab" if w.get_tab() != i as i32 => {
+                        self.remember_login(w, Method::from_tab(i)?)
                     }
-                    "refresh-qr" if w.get_tab() == 0 => Method::Scan,
+                    "provider" if w.get_tab() == 0 => {
+                        if !self.login_prefs.select_provider(i) {
+                            return Ok(());
+                        }
+                        self.save_login_prefs(w);
+                    }
+                    "refresh-qr" if w.get_tab() == 0 => {}
                     _ => return Ok(()),
-                };
+                }
                 if let Some(t) = self.task.take() {
                     self.retire(t);
                 }
-                self.remember_login(w, next);
                 self.show_method(w)?;
             }
             "code" | "submit" => self.submit_login(w, a == "code")?,
@@ -829,8 +668,12 @@ impl App {
             self.chart_visible = visible;
             if visible {
                 self.stats.draw(w);
+                if !self.stopping {
+                    self.probe(w, false);
+                }
             } else {
                 self.stats.pause();
+                self.cancel_probes(w, true);
             }
         }
     }
@@ -851,7 +694,7 @@ impl App {
             self.log(w, "无法保存上次使用的节点");
         }
         self.exit = true;
-        self.probe_pool.cancel(|_| true);
+        self.probe_pool.cancel(None);
         if let Some(t) = self.background.take() {
             self.retire(t);
         }
@@ -961,6 +804,7 @@ impl App {
             }
             if message == "Tunnel ready" {
                 self.disconnected = false;
+                self.stats.ready(Instant::now());
                 self.connected(w);
                 return Ok(());
             }
@@ -1029,7 +873,7 @@ impl App {
             } else if s.contains("10061") || s.contains("refused") {
                 "连接被拒绝"
             } else if s.contains("10054") || s.contains("reset by peer") {
-                "连接中断（远端重置）"
+                "连接中断，远端重置"
             } else if s.contains("timeout") || s.contains("timed out") {
                 "连接超时"
             } else {
@@ -1049,7 +893,7 @@ impl App {
                 } else if s.contains("password update") {
                     "凭证激活失败，请检查密码或登录学校认证页面"
                 } else if s.contains("WebVPN login failed") {
-                    "登录失败（请检查账号和验证码）"
+                    "登录失败，请检查账号和验证码"
                 } else if s.contains("expected email or mobile") {
                     "手机号或邮箱格式错误"
                 } else {
@@ -1162,7 +1006,7 @@ impl App {
         if let Some(t) = self.background.take() {
             self.retire(t);
         }
-        self.probe_pool.cancel(|_| true);
+        self.probe_pool.cancel(None);
         for i in 0..self.peers.len() {
             if self.cfg.settings.nodes[i].via == config::Access::Webvpn
                 || self.probes[i].started.is_some()
@@ -1268,7 +1112,7 @@ impl App {
             _ => {}
         }
         self.poll_probes(w);
-        while let Ok(Event::Update(s)) = self.rx.try_recv() {
+        while let Ok(s) = self.updates.try_recv() {
             self.log(w, &s);
         }
         while let Some(Ok(msg)) = self.task.as_ref().map(|t| t.rx.try_recv()) {
@@ -1331,9 +1175,12 @@ impl App {
             }
         }
         self.finish_retiring(w)?;
+        if !self.exit && self.chart_visible {
+            self.stats.tick(w, Instant::now());
+        }
         if !self.exit && self.last.elapsed().as_secs() >= 1 {
             self.last = Instant::now();
-            if !self.stopping {
+            if self.chart_visible && !self.stopping {
                 self.probe(w, false);
             }
             let dark = if w.get_theme() == 2 {
@@ -1373,10 +1220,11 @@ impl App {
         }
     }
 
+    #[cfg(any(test, feature = "gui-smoke"))]
     fn smoke_ready(&self, w: &Desktop, wait_for_traffic: bool) -> bool {
         w.get_connected()
             && self.active_routes != 0
-            && self.stats.since.is_some()
+            && self.stats.sampled
             && (!wait_for_traffic || std::path::Path::new("smoke-ok").is_file())
     }
 
@@ -1406,7 +1254,8 @@ impl App {
 }
 pub fn run() -> Result<()> {
     let smoke = env::args().any(|a| a == "--smoke");
-    let tun = env::args().any(|a| a == "--tun");
+    #[cfg(not(feature = "gui-smoke"))]
+    ensure!(!smoke, "Build with gui-smoke to run desktop checks");
     // Only the process that will run the UI may acquire the instance mutex.
     let handoff = !smoke && elevation::forwarding_requested();
     if !smoke && (elevation::relaunch() || !platform::first(handoff)) {
@@ -1414,7 +1263,8 @@ pub fn run() -> Result<()> {
     }
     let w = login::desktop()?;
     platform::enable_drag(&w);
-    if smoke && !tun {
+    #[cfg(feature = "gui-smoke")]
+    if smoke && !env::args().any(|a| a == "--tun") {
         return smoke::offline(w);
     }
     let mut app = App::init(&w, smoke).inspect_err(|err| {
@@ -1463,9 +1313,15 @@ pub fn run() -> Result<()> {
     let a = app.clone();
     let handle = w.as_weak();
     let started = Instant::now();
-    let wait_for_traffic = smoke && env::args().any(|arg| arg == "--wait-for-traffic");
-    let passed = Rc::new(std::cell::Cell::new(false));
-    let passed_in_timer = passed.clone();
+    #[cfg(feature = "gui-smoke")]
+    let (wait_for_traffic, passed, passed_in_timer) = {
+        let passed = Rc::new(std::cell::Cell::new(false));
+        (
+            env::args().any(|arg| arg == "--wait-for-traffic"),
+            passed.clone(),
+            passed,
+        )
+    };
     let tray_warned = std::cell::Cell::new(false);
     timer.start(
         slint::TimerMode::Repeated,
@@ -1489,6 +1345,7 @@ pub fn run() -> Result<()> {
                 if let Err(e) = a.poll(&w) {
                     a.log(&w, &e.to_string());
                 }
+                #[cfg(feature = "gui-smoke")]
                 if smoke && !a.exit {
                     let ready = a.smoke_ready(&w, wait_for_traffic);
                     if ready || started.elapsed() >= Duration::from_secs(25) {
@@ -1500,6 +1357,7 @@ pub fn run() -> Result<()> {
         },
     );
     slint::run_event_loop()?;
+    #[cfg(feature = "gui-smoke")]
     if smoke {
         ensure!(
             passed.get(),
@@ -1511,67 +1369,6 @@ pub fn run() -> Result<()> {
 
 #[cfg(test)]
 mod session_tests;
-
-#[cfg(test)]
-mod probe_tests {
-    use super::*;
-
-    #[test]
-    fn only_real_timeouts_are_displayed_as_such() {
-        use std::os::windows::process::ExitStatusExt;
-        let result = |status, stdout: &str, stderr: &str| {
-            probe_result(Ok(std::process::Output {
-                status: std::process::ExitStatus::from_raw(status),
-                stdout: stdout.into(),
-                stderr: stderr.into(),
-            }))
-        };
-        assert_eq!(result(0, "fixture RTT 2.9 ms", ""), 3);
-        assert_eq!(result(1, "", "deadline has elapsed"), TIMED_OUT);
-        assert_eq!(result(1, "", "invalid node"), PROBE_FAILED);
-        assert_eq!(result(1, "", "invalid probe_timeout_secs"), PROBE_FAILED);
-        assert_eq!(result(1, "", "WebVPN session expired"), PROBE_FAILED);
-        assert_eq!(
-            result(1, "", "direct probe would use active tunnel"),
-            NO_DIRECT_PROBE
-        );
-        assert_eq!(result(0, "unexpected", ""), PROBE_FAILED);
-    }
-
-    #[test]
-    fn selected_refreshes_without_opening_and_does_not_overlap() {
-        let mut state = ProbeState::default();
-        let now = Instant::now();
-        assert!(state.begin(true, false, now));
-        assert!(!state.begin(true, true, now));
-        assert!(state.finish(now, now, 5));
-        assert!(!state.begin(true, true, now));
-        assert!(state.begin(true, false, now + Duration::from_secs(5)));
-    }
-
-    #[test]
-    fn old_probe_cannot_finish_a_new_measurement_after_login() {
-        let mut state = ProbeState::default();
-        let previous = Instant::now();
-        let current = previous + Duration::from_secs(1);
-        assert!(state.begin(true, false, current));
-        assert!(!state.finish(previous, current, 5));
-        assert!(!state.begin(true, false, current));
-        assert!(state.finish(current, current, 5));
-    }
-
-    #[test]
-    fn other_nodes_only_probe_on_open_and_ignore_superseded_results() {
-        let mut state = ProbeState::default();
-        let now = Instant::now();
-        assert!(!state.begin(false, false, now));
-        assert!(state.begin(false, true, now));
-        assert!(!state.begin(true, false, now));
-        state.measured(now, 5);
-        assert!(!state.finish(now, now, 5));
-        assert!(!state.begin(false, false, now + Duration::from_secs(10)));
-    }
-}
 
 #[test]
 fn exit_is_logged_once_when_session_ends() {

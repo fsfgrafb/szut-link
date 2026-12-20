@@ -100,7 +100,19 @@ via = "direct"
     assert!(!w.get_connected());
     app.line(&w, "2026-12-19T22:35:05.300+08:00 Tunnel ready")?;
     assert!(w.get_connected());
+    let ready = app.stats.since.unwrap();
+    assert!(!app.stats.sampled);
+    // Even without reports, normal GUI polls must show every elapsed second.
+    let mut seconds = Vec::new();
+    for i in 0..=18 {
+        app.stats.tick(&w, ready + Duration::from_millis(180 * i));
+        seconds.push(w.get_metrics().row_data(0).unwrap().to_string());
+    }
+    seconds.dedup();
+    assert_eq!(seconds, ["00:00:00", "00:00:01", "00:00:02", "00:00:03"]);
     app.line(&w, "STATS 42 84 9.1 42 84")?;
+    assert_eq!(app.stats.since, Some(ready));
+    assert!(app.stats.sampled);
     assert_eq!(app.logs.text().matches("已连接fixture").count(), 1);
     let flow_path = dir.join("gui.log");
     let flows = &app.task.as_ref().unwrap().flows;
@@ -142,16 +154,32 @@ via = "direct"
     w.set_page(0);
     app.sync_chart(&w);
     assert!(app.chart_visible && app.monitor_active);
+    // Queue a due measurement without launching a real CLI process.
+    app.probes[0].next = None;
+    app.probe(&w, false);
+    assert!(app.probes[0].started.is_some());
     w.set_page(2);
     app.action(&w, "page", 2)?;
     assert!(!app.chart_visible && app.monitor_active);
+    assert!(app.probe_pool.idle() && app.probes[0].started.is_none());
+    app.probe(&w, false);
+    assert!(app.probe_pool.idle());
+    w.set_page(1);
+    app.action(&w, "page", 1)?;
+    app.probe(&w, false);
+    assert!(app.probe_pool.idle());
     app.line(&w, "STATS 50 100 6.4 50 100")?;
+    app.stats.since = Some(Instant::now() - Duration::from_secs(73));
     w.set_page(0);
     app.action(&w, "page", 0)?;
     assert!(app.chart_visible);
+    assert_eq!(w.get_metrics().row_data(0).unwrap(), "00:01:13");
+    assert!(app.probes[0].started.is_some());
     app.visible = false;
     app.sync_chart(&w);
     assert!(!app.chart_visible && !app.monitor_active);
+    app.probe(&w, false);
+    assert!(app.probe_pool.idle() && app.probes[0].started.is_none());
     assert!(w.get_connected());
     app.line(&w, "STATS 0 10000000 1961 0 10000000 responding")?;
     app.line(&w, "STATS 0 10000000 1961 0 10000000 responding")?;
@@ -422,11 +450,8 @@ via = "direct"
 fn switch_scan_cases(app: &mut App, w: &Desktop) -> Result<()> {
     app.login_prefs.method = Method::Scan;
     app.login_prefs.prefill(w);
-    assert_eq!(
-        login::scan_command(w.get_scan_provider() as usize),
-        Some("wechat-ui")
-    );
-    assert_eq!(login::scan_command(usize::MAX), None);
+    assert_eq!(w.get_scan_provider(), 1);
+    assert_eq!(app.login_prefs.scan_command(), "wechat-ui");
 
     let (tx, rx) = mpsc::channel();
     let (cancel, stopped) = mpsc::channel();
@@ -441,10 +466,8 @@ fn switch_scan_cases(app: &mut App, w: &Desktop) -> Result<()> {
     app.action(w, "provider", 0)?;
     assert!(stopped.try_recv().is_ok());
     assert!(w.get_auth_switching() && app.task.is_none());
-    assert_eq!(
-        login::scan_command(w.get_scan_provider() as usize),
-        Some("wecom-ui")
-    );
+    assert_eq!(w.get_scan_provider(), 0);
+    assert_eq!(LoginPrefs::load(&app.state)?.scan_command(), "wecom-ui");
     tx.send(Msg::Line(format!("QR {}", smoke::qr_fixture())))?;
     tx.send(Msg::Line("SCANNED".into()))?;
     tx.send(Msg::Line("SCAN_VERIFYING".into()))?;
@@ -454,6 +477,7 @@ fn switch_scan_cases(app: &mut App, w: &Desktop) -> Result<()> {
     app.action(w, "refresh-qr", 0)?;
     assert_eq!(w.get_scan_provider(), 0);
     app.action(w, "provider", 1)?;
+    assert_eq!(LoginPrefs::load(&app.state)?.scan_command(), "wechat-ui");
     app.action(w, "provider", 0)?;
     assert!(app.task.is_none() && app.retiring.len() == 1);
     app.action(w, "tab", 2)?;
@@ -463,8 +487,12 @@ fn switch_scan_cases(app: &mut App, w: &Desktop) -> Result<()> {
     app.poll(w)?;
     assert!(!app.session && app.task.is_none() && app.retiring.is_empty());
     assert!(w.get_login() && w.get_can_request());
+    app.login_prefs = LoginPrefs::load(&app.state)?;
+    assert!(app.login_prefs.method == Method::Email);
+    w.set_scan_provider(1);
     app.login_prefs.method = Method::Scan;
     app.login_prefs.prefill(w);
+    assert_eq!(w.get_scan_provider(), 0);
     Ok(())
 }
 

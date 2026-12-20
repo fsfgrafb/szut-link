@@ -149,7 +149,7 @@ pub fn autostart_enabled() -> Result<bool> {
     match status {
         ERROR_SUCCESS => Ok(actual == expected),
         ERROR_FILE_NOT_FOUND | ERROR_MORE_DATA => Ok(false),
-        _ => anyhow::bail!("无法读取开机自启设置 ({status})"),
+        _ => anyhow::bail!("无法读取开机自启设置，错误码 {status}"),
     }
 }
 
@@ -171,7 +171,7 @@ pub fn autostart(enable: bool) -> Result<()> {
     };
     ensure!(
         status == ERROR_SUCCESS || (!enable && status == ERROR_FILE_NOT_FOUND),
-        "无法更改开机自启 ({status})"
+        "无法更改开机自启，错误码 {status}"
     );
     Ok(())
 }
@@ -308,8 +308,9 @@ impl Tray {
         if tip == self.last {
             return true;
         }
+        const INACTIVE: u32 = 0xff8894a6;
         let color: u32 = if w.get_login() {
-            0xff9bc6f5
+            INACTIVE
         } else if w.get_connected() {
             0xff10b989
         } else if w.get_status() == "连接失败" || w.get_status() == "等待网络" {
@@ -317,7 +318,7 @@ impl Tray {
         } else if w.get_enabled_now() {
             0xffffad36
         } else {
-            0xff8894a6
+            INACTIVE
         };
         let alpha = include_bytes!(concat!(env!("OUT_DIR"), "/tray.alpha"));
         let pixels = alpha.map(|a| {

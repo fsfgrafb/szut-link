@@ -3,6 +3,9 @@ use anyhow::{Context, Result, ensure};
 use ipnet::Ipv4Net;
 use serde::Deserialize;
 
+/// Maximum simultaneous short connections from the desktop node picker.
+pub const PROBE_LIMIT: usize = 4;
+
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
@@ -48,7 +51,7 @@ impl Default for Config {
         Self {
             nodes: vec![],
             legacy_mode: None,
-            routes: crate::routes::defaults(),
+            routes: vec![Ipv4Net::new([10, 0, 0, 0].into(), 8).unwrap()],
             exclude: vec![],
             _retired_targets: serde::de::IgnoredAny,
             ui: Default::default(),
@@ -179,5 +182,30 @@ mod tests {
         assert!(Config::parse_settings("nodes=[]").is_ok());
         assert!(Config::parse("nodes=[]").is_err());
         assert!(Config::parse_settings(&format!("{node}\nvia='webvpn'")).is_ok());
+    }
+
+    #[test]
+    fn migrate_old_connection_modes() {
+        let node = "[[nodes]]\nname='test'\naddress='192.0.2.1'";
+        for mode in ["single", "split"] {
+            let cfg = Config::parse(&format!("mode='{mode}'\n{node}")).unwrap();
+            assert_eq!(cfg.used_split(), mode == "split");
+        }
+        assert!(Config::parse(&format!("mode='invalid'\n{node}")).is_err());
+    }
+
+    #[test]
+    fn restore_node_or_fall_back() {
+        let cfg = Config::parse(
+            "[[nodes]]\nname='a'\naddress='192.0.2.1'\n[[nodes]]\nname='b'\naddress='192.0.2.2'",
+        )
+        .unwrap();
+        assert_eq!(cfg.select(None, None).unwrap().name, "a");
+        assert_eq!(cfg.select(None, Some("b")).unwrap().name, "b");
+        assert_eq!(cfg.select(None, Some("deleted")).unwrap().name, "a");
+        assert_eq!(cfg.select(Some("a"), Some("b")).unwrap().name, "a");
+        assert!(cfg.select(Some("deleted"), None).is_err());
+        assert!(Config::parse("nodes=[]").is_err());
+        assert!(Config::parse("default_node='b'").is_err());
     }
 }

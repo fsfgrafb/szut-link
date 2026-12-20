@@ -17,10 +17,12 @@ pub use crate::config::client::{Access, Config, Node};
 
 use std::net::IpAddr;
 
+mod diagnostics;
+use diagnostics::{Diagnostics, Drops};
 mod flow_log;
 mod health;
-#[cfg(test)]
-mod route_tests;
+mod routes;
+use routes::*;
 mod streams;
 mod udp_frag;
 
@@ -53,69 +55,13 @@ async fn read_packet(t: &Tun, b: &mut [u8]) -> Result<usize> {
     )
 }
 #[cfg(unix)]
-async fn write_packet(t: &Tun, b: &[u8]) -> Result<usize> {
+async fn write_packet(t: &Tun, b: &[u8], _drops: &Drops) -> Result<usize> {
     let n = t
         .async_io(tokio::io::Interest::WRITABLE, |mut fd| fd.write(b))
         .await?;
     ensure!(n == b.len(), "short TUN write");
     Ok(n)
 }
-#[cfg(any(unix, test))]
-fn route_prefix(line: &str) -> Option<Ipv4Net> {
-    // iproute2 prints the route type before special destinations.
-    let mut words = line.split_whitespace();
-    let prefix = match words.next()? {
-        "blackhole" | "unreachable" | "prohibit" | "throw" | "unicast" | "local" | "broadcast"
-        | "multicast" | "anycast" | "nat" => words.next()?,
-        prefix => prefix,
-    };
-    let net = prefix
-        .parse::<Ipv4Net>()
-        .ok()
-        .or_else(|| prefix.parse::<Ipv4Addr>().ok().map(Into::into))?;
-    (net.prefix_len() != 0).then_some(net)
-}
-
-fn route_plan(config: &Config, endpoint: IpAddr, mut existing: Vec<Ipv4Net>) -> Vec<Ipv4Net> {
-    existing.extend_from_slice(&config.exclude);
-    // A dual-stack WebVPN gateway can use IPv6 for its transport. Only an
-    // IPv4 transport peer can be caught by the IPv4 TUN routes.
-    if let IpAddr::V4(ip) = endpoint.to_canonical() {
-        existing.push(ip.into());
-    }
-    crate::routes::Routes {
-        routes: config.routes.clone(),
-        exclude: existing,
-    }
-    .prefixes()
-}
-
-#[cfg(any(unix, test))]
-fn tun_route(line: &str) -> bool {
-    let mut words = line.split_whitespace();
-    words.any(|s| s == "dev") && words.next() == Some("szut0")
-}
-
-#[cfg(any(unix, test))]
-fn desired(config: &Config, endpoint: impl Into<IpAddr>, table: &str) -> Vec<Ipv4Net> {
-    let existing = table
-        .lines()
-        .filter(|line| !tun_route(line))
-        .filter_map(route_prefix)
-        .collect();
-    route_plan(config, endpoint.into(), existing)
-}
-
-fn report_routes(previous: &mut Option<usize>, count: usize) {
-    if previous.replace(count) != Some(count) {
-        if count == 0 {
-            logging::log("No active routes");
-        } else {
-            logging::log(&format!("Active routes {count}"));
-        }
-    }
-}
-
 #[cfg(unix)]
 fn sync_routes(config: &Config, endpoint: IpAddr) -> Result<usize> {
     let table = ip(&["-4", "route", "show", "table", "main"])?;
@@ -320,6 +266,10 @@ pub async fn run(
     logging::log("Tunnel ready");
     let up = Cell::new(0u64);
     let down = Cell::new(0u64);
+    let drops = Drops::default();
+    let mut journal = monitor.writer.session();
+    // Flush diagnostics before bulk flow closures, including on cancellation.
+    let mut diagnostics = Diagnostics::new(&monitor.writer, &drops);
     let (echo_tx, mut echo_rx) = mpsc::channel(32);
     let receive = async {
         #[cfg(unix)]
@@ -337,8 +287,9 @@ pub async fn run(
             if packet.len() >= 20 && packet[9] == 1 {
                 if config.icmp
                     && let Some(request) = Echo::parse(&packet)
+                    && let Err(mpsc::error::TrySendError::Full(_)) = echo_tx.try_send(request)
                 {
-                    let _ = echo_tx.try_send(request);
+                    drops.icmp();
                 }
                 continue;
             }
@@ -352,7 +303,7 @@ pub async fn run(
     let transmit = async {
         while let Some(pkt) = packets.next().await {
             let pkt = pkt?;
-            let n = write_packet(&tun, &pkt).await?;
+            let n = write_packet(&tun, &pkt, &drops).await?;
             down.set(down.get() + n as u64);
         }
         Ok::<(), anyhow::Error>(())
@@ -368,12 +319,10 @@ pub async fn run(
             Duration::from_secs(config.pong_timeout_secs),
         ));
         let mut streams = streams::Streams::default();
-        let mut journal = monitor.writer.session();
         let open_timeout = Duration::from_secs(config.flow_open_timeout_secs);
         let mut commands = Commands::new(&out);
         let slot = out.reserve();
         tokio::pin!(slot);
-        let mut lost = DatagramLoss::default();
         let mut udp_ids = HashMap::new();
         let mut addresses = HashMap::new();
         let mut last_seen = HashMap::new();
@@ -398,8 +347,9 @@ pub async fn run(
                     commands.flush_one(permit?);
                     slot.set(out.reserve());
                 }
-                _=timer.tick()=>{
+                scheduled=timer.tick()=>{
                     let now=std::time::Instant::now();
+                    diagnostics.sample(now, scheduled.into_std(), out.capacity()==0, frames.capacity()==0);
                     if let Some(probe_id)=health.expire(config,now)? {
                         commands.close(probe_id)?;
                         rtt="timeout".into();
@@ -448,6 +398,8 @@ pub async fn run(
                         id=id.checked_add(1).context("exhausted flow ids")?;
                         commands.post(packet(ECHO,id,&req.data))?;
                         echoes.insert(id,req);
+                    }else{
+                        drops.icmp();
                     }
                 }
                 Some((payload,src,dest))=datagrams.next()=>{
@@ -458,7 +410,7 @@ pub async fn run(
                         None=>id.checked_add(1).context("exhausted flow ids")?,
                     };
                     if !commands.datagram(i,known.is_none().then_some(dest),&payload)? {
-                        lost.dropped();
+                        drops.udp();
                         continue;
                     }
                     if known.is_none(){
@@ -478,7 +430,7 @@ pub async fn run(
                     else if frame.op==ECHO{
                         if let Some(req)=echoes.remove(&frame.id){
                             let packet=req.reply()?;
-                            let n=write_packet(&tun,&packet).await?;
+                            let n=write_packet(&tun,&packet,&drops).await?;
                             down.set(down.get()+n as u64);
                         }
                     }
@@ -487,7 +439,7 @@ pub async fn run(
                             READY=>journal.ready(frame.id),
                             DATA=>{
                                 last_seen.insert(frame.id,std::time::Instant::now());
-                                let n=reply_udp(&tun,dest,src,&frame.data).await?;
+                                let n=reply_udp(&tun,dest,src,&frame.data,&drops).await?;
                                 down.set(down.get()+n as u64);
                             }
                             CLOSE=>{
@@ -558,6 +510,7 @@ async fn reply_udp(
     source: SocketAddr,
     target: SocketAddr,
     data: &[u8],
+    drops: &Drops,
 ) -> Result<usize> {
     let (SocketAddr::V4(src), SocketAddr::V4(dst)) = (source, target) else {
         bail!("expected IPv4")
@@ -567,11 +520,11 @@ async fn reply_udp(
     let mut packet = Vec::with_capacity(builder.size(data.len()));
     builder.write(&mut packet, data)?;
     if packet.len() <= udp_frag::MTU {
-        return write_packet(tun, &packet).await;
+        return write_packet(tun, &packet, drops).await;
     }
     let mut written = 0;
     for part in udp_frag::split(&packet)? {
-        let n = write_packet(tun, &part?).await?;
+        let n = write_packet(tun, &part?, drops).await?;
         if n == 0 {
             break; // Wintun dropped this fragment. The rest cannot be reassembled.
         }
@@ -618,70 +571,6 @@ mod tests {
         tokio::select! {
             _ = listener.accept() => panic!("unexpected direct connection"),
             result = probe(&node, "") => assert!(result.unwrap_err().to_string().contains("Cookie")),
-        }
-    }
-
-    #[test]
-    fn migrate_old_connection_modes() {
-        let node = "[[nodes]]\nname='test'\naddress='192.0.2.1'";
-        for mode in ["single", "split"] {
-            let cfg = Config::parse(&format!("mode='{mode}'\n{node}")).unwrap();
-            assert_eq!(cfg.used_split(), mode == "split");
-        }
-        assert!(Config::parse(&format!("mode='invalid'\n{node}")).is_err());
-    }
-
-    #[test]
-    fn restore_node_or_fall_back() {
-        let cfg = Config::parse(
-            "[[nodes]]\nname='a'\naddress='192.0.2.1'\n[[nodes]]\nname='b'\naddress='192.0.2.2'",
-        )
-        .unwrap();
-        assert_eq!(cfg.select(None, None).unwrap().name, "a");
-        assert_eq!(cfg.select(None, Some("b")).unwrap().name, "b");
-        assert_eq!(cfg.select(None, Some("deleted")).unwrap().name, "a");
-        assert_eq!(cfg.select(Some("a"), Some("b")).unwrap().name, "a");
-        assert!(cfg.select(Some("deleted"), None).is_err());
-        assert!(Config::parse("nodes=[]").is_err());
-        assert!(Config::parse("default_node='b'").is_err());
-    }
-
-    #[test]
-    fn retired_targets_never_install_routes() {
-        let cfg = Config::parse(
-            r#"routes = ["192.0.2.0/24"]
-discovery = ["10.0.1.255","239.1.1.1"]
-[[nodes]]
-name="test"
-address="127.0.0.1"
-[ui]
-broadcast=true
-multicast=true
-theme="dark"
-[update]
-enabled=false"#,
-        )
-        .unwrap();
-        assert_eq!(desired(&cfg, Ipv4Addr::LOCALHOST, ""), cfg.routes);
-        assert_eq!(cfg.ui.theme, "dark");
-        assert!(!cfg.update.enabled);
-    }
-
-    #[test]
-    fn keep_local_routes_and_endpoint_outside_tun() {
-        let routes = desired(
-            &Config::default(),
-            Ipv4Addr::new(10, 18, 47, 77),
-            "10.7.0.0/16 dev eth0",
-        );
-        for (address, expected) in [
-            ("10.7.0.1", false),
-            ("10.18.47.77", false),
-            ("10.18.47.78", true),
-            ("11.0.0.1", false),
-        ] {
-            let address: std::net::Ipv4Addr = address.parse().unwrap();
-            assert_eq!(routes.iter().any(|net| net.contains(&address)), expected);
         }
     }
 }

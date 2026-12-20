@@ -183,7 +183,10 @@ pub(super) async fn create_tun(
 
 // A full Wintun ring is transient. Let the runtime run other work once,
 // then drop only this packet if the OS still hasn't drained the ring.
-async fn allocate<T>(mut reserve: impl FnMut() -> wintun::Result<T>) -> Result<Option<T>> {
+async fn allocate<T>(
+    drops: &Drops,
+    mut reserve: impl FnMut() -> wintun::Result<T>,
+) -> Result<Option<T>> {
     for attempt in 0..2 {
         match reserve() {
             Ok(packet) => return Ok(Some(packet)),
@@ -195,12 +198,13 @@ async fn allocate<T>(mut reserve: impl FnMut() -> wintun::Result<T>) -> Result<O
             Err(error) => return Err(error.into()),
         }
     }
+    drops.wintun();
     Ok(None)
 }
 
-pub(super) async fn write_packet(t: &Tun, b: &[u8]) -> Result<usize> {
+pub(super) async fn write_packet(t: &Tun, b: &[u8], drops: &Drops) -> Result<usize> {
     let size = b.len().try_into()?;
-    let Some(mut p) = allocate(|| t.session.allocate_send_packet(size)).await? else {
+    let Some(mut p) = allocate(drops, || t.session.allocate_send_packet(size)).await? else {
         return Ok(0);
     };
     p.bytes_mut().copy_from_slice(b);
@@ -224,16 +228,18 @@ mod tests {
     #[tokio::test]
     async fn full_ring_can_recover_or_drop_one_packet_only() -> Result<()> {
         let full = || io::Error::from_raw_os_error(ERROR_BUFFER_OVERFLOW as i32).into();
+        let drops = Drops::default();
         let mut tries = 0;
-        let result = allocate(|| {
+        let result = allocate(&drops, || {
             tries += 1;
             if tries == 1 { Err(full()) } else { Ok(42) }
         })
         .await?;
         assert_eq!(result, Some(42));
+        assert_eq!(drops.wintun_count(), 0);
         let mut tries = 0;
         assert!(
-            allocate::<()>(|| {
+            allocate::<()>(&drops, || {
                 tries += 1;
                 Err(full())
             })
@@ -242,10 +248,11 @@ mod tests {
         );
         assert_eq!(tries, 2);
         assert!(
-            allocate::<()>(|| Err(wintun::Error::ShuttingDown))
+            allocate::<()>(&drops, || Err(wintun::Error::ShuttingDown))
                 .await
                 .is_err()
         );
+        assert_eq!(drops.wintun_count(), 1);
         Ok(())
     }
 }

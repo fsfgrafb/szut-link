@@ -1,4 +1,4 @@
-import { LineEdit, ListView, Palette, ScrollView, Spinner } from "std-widgets.slint";
+import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
 export enum LinkState { idle, connecting, connected, no-routes }
 export enum ScanState { ended, loading, ready, scanned, verifying }
 export enum CodeState { idle, sending, sent, resend }
@@ -9,20 +9,80 @@ export struct ChartTick { label: string, center: float, alpha: float }
 component Btn inherits Rectangle {
     in property<bool> enabled: true;
     in property<string> label;
-    in property<image> glyph;
     in property<length> label-size:16px;
     in property<color> ink: #526987;
     in property<color> fill: transparent;
     callback hit;
     border-radius: 10px;
     background: fill;
-    Rectangle {width:100%;height:100%;border-radius:10px;background:!root.enabled ? transparent : touch.pressed ? #5982ac25 : touch.has-hover ? #5982ac16 : transparent;}
-    if root.glyph.width > 0: Image {
-        x:(parent.width - 62px) / 2; y:(parent.height - self.height) / 2;
-        width:20px;height:20px;source:root.glyph;colorize:root.ink;
+    private property<color> caption:ink;
+    animate caption, background { duration:140ms; easing:ease-out; }
+    Rectangle {
+        width:100%;height:100%;border-radius:root.border-radius;
+        background:!root.enabled ? transparent : touch.pressed ? #5982ac30 : touch.has-hover ? #5982ac16 : transparent;
+        animate background {duration:100ms;easing:ease-out;}
     }
-    Text { x:root.glyph.width > 0 ? 26px : 0px; width:parent.width - self.x; text: root.label; color: root.ink; font-size:root.label-size; font-weight: 600; horizontal-alignment:center; vertical-alignment:center; overflow:elide; }
+    Text { text: root.label; color: root.caption; font-size:root.label-size; font-weight: 600; horizontal-alignment:center; vertical-alignment:center; overflow:elide; }
     touch := TouchArea { enabled:root.enabled; x:0;y:0;width:100%;height:100%; mouse-cursor:pointer; clicked => { if root.enabled { root.hit(); } } }
+}
+// One moving surface previews pointer intent. Selection only changes on click.
+component ChoiceStrip inherits Rectangle {
+    in property<[string]> labels;
+    in property<int> selected;
+    in property<bool> enabled:true;
+    in property<color> highlight;
+    in property<length> gap:6px;
+    out property<length> step:(self.width + gap) / max(1, labels.length);
+    out property<length> cell-width:step - gap;
+    private property<int> hovered:-1;
+    out property<int> preview:enabled && hovered >= 0 ? hovered : selected;
+    callback choose(int);
+    Rectangle {
+        x:root.step * root.preview;width:root.cell-width;height:100%;
+        border-radius:root.border-radius;background:root.highlight;
+        animate x {duration:180ms;easing:cubic-bezier(0.2,0,0.2,1);}
+    }
+    @children
+    // Gaps keep the last preview but never accept a selection.
+    TouchArea {
+        width:100%;height:100%;enabled:root.enabled;
+        changed has-hover => {if !self.has-hover {root.hovered=-1;}}
+        for name[i] in root.labels: TouchArea {
+            x:i * root.step;y:0;width:root.cell-width;height:100%;
+            enabled:root.enabled;mouse-cursor:pointer;
+            accessible-role:button;accessible-label:name;
+            changed has-hover => {if self.has-hover {root.hovered=i;}}
+            clicked=>{root.choose(i);}
+            accessible-action-default=>{if root.enabled {root.choose(i);}}
+        }
+    }
+}
+// Preserve the native editor's input methods, selection and clear button.
+component Field inherits Rectangle {
+    in-out property<string> text <=> editor.text;
+    in property<string> hint;
+    in property<bool> read-only;
+    in property<bool> password;
+    in property<color> line;
+    in property<color> accent;
+    callback edited;
+    callback accepted;
+    forward-focus:editor;
+    border-radius:10px;
+    border-width:1px;
+    border-color:editor.has-focus ? root.accent : root.line;
+    animate border-color {duration:120ms;}
+    Rectangle {
+        x:1px;y:1px;width:parent.width - 2px;height:parent.height - 2px;
+        border-radius:9px;clip:true;
+        editor := LineEdit {
+            x:-2px;y:-2px;width:parent.width + 4px;height:parent.height + 4px;
+            input-type:root.password ? InputType.password : InputType.text;
+            read-only:root.read-only;placeholder-text:root.hint;font-size:18px;
+            edited => {root.edited();}
+            accepted => {root.accepted();}
+        }
+    }
 }
 component NodeRow inherits Rectangle {
     in property<Peer> peer;
@@ -38,10 +98,10 @@ component NodeRow inherits Rectangle {
     callback hit;
     border-radius: 12px;
     background: touch.has-hover || active ? #649acc1c : transparent;
-    if root.active: Path {
-        x:14px;y:(parent.height - self.height) / 2;width:14px;height:10px;
-        stroke:root.dark ? #9bc6f5 : #164f91;stroke-width:2px;
-        stroke-line-cap:round;stroke-line-join:round;commands:"M1 5 L5 9 L13 1";
+    animate background {duration:100ms;easing:ease-out;}
+    if root.active: Image {
+        x:11px;y:(parent.height - self.height) / 2;width:20px;height:20px;
+        source:@image-url("icons/check.svg");colorize:root.dark ? #9bc6f5 : #164f91;
     }
     Text {
         x:40px; width:root.label-end - self.x;
@@ -72,7 +132,7 @@ component NodeRow inherits Rectangle {
 }
 export component Desktop inherits Window {
     default-font-family:"Microsoft YaHei UI"; default-font-size:16px;
-    no-frame:true;title:"SZUT Link"; width:420px;height:570px;
+    no-frame:true;title:"SZUT Link"; width:420px;height:560px;
     // Keep custom surfaces and the built-in editors on the same palette.
     out property<bool> dark: Palette.color-scheme == ColorScheme.dark;
     public function apply-theme(is-dark: bool) {
@@ -87,6 +147,31 @@ export component Desktop inherits Window {
         if node-popup.is-open { node-popup.close(); }
     }
     changed page => { root.close-nodes(); }
+    // Only the presentation trails the selection. Quick clicks can retarget
+    // the current animation without queuing work or delaying page changes.
+    private property<float> page-cursor: page;
+    private property<float> form-cursor: tab == 0 ? 0 : 1;
+    private property<float> login-cursor: login ? 1 : 0;
+    animate page-cursor, form-cursor, login-cursor {duration:190ms;easing:cubic-bezier(0.2,0,0.2,1);}
+    private property<float> slide: clamp(page - page-cursor, -1, 1);
+    private property<float> auth-slide: (login ? 1 : 0) - login-cursor;
+    private property<float> form-slide: (tab == 0 ? 0 : 1) - form-cursor;
+    // The two code methods share the same editor. Swap its contents at the
+    // invisible midpoint, without caching an outgoing password or code.
+    private property<int> pending-tab:-1;
+    private property<duration> form-duration:90ms;
+    private property<float> form-exit:pending-tab >= 0 ? 1 : 0;
+    animate form-exit {duration:root.form-duration;easing:ease-in-out;}
+    changed login => {root.pending-tab=-1;}
+    Timer {
+        interval:root.form-duration;running:root.pending-tab >= 0;
+        triggered=>{
+            if root.login && root.pending-tab >= 0 {root.action("tab", root.pending-tab);}
+            root.pending-tab=-1;
+        }
+    }
+    private property<length> inset:24px;
+    private property<length> body-width:root.width - 2 * inset;
     in-out property<LinkState> link-state;
     out property<bool> connected: link-state == LinkState.connected;
     in-out property<bool> enabled-now;
@@ -114,7 +199,7 @@ export component Desktop inherits Window {
     in-out property<bool> auth-switching;
     in-out property<CodeState> code-state;
     pure callback filled(string) -> bool;
-    private property<bool> form-ready: login && tab != 0 && !auth-busy && !auth-switching && root.filled(account);
+    private property<bool> form-ready: login && tab != 0 && pending-tab < 0 && !auth-busy && !auth-switching && root.filled(account);
     out property<bool> can-submit: form-ready && root.filled(secret ? activation-password : answer);
     out property<bool> can-request: form-ready && !secret && (code-state == CodeState.idle || code-state == CodeState.resend);
     Timer {
@@ -128,14 +213,20 @@ export component Desktop inherits Window {
     in-out property<[string]> metrics;
     callback action(string,int);
     out property<color> ink: dark ? #e5e9ef : #202936;
-    out property<color> panel: dark ? #22272e : #ffffff;
+    // A native menu takes a single snapshot and cannot follow the panel fade.
+    out property<color> panel-base: dark ? #22272e : #ffffff;
+    private property<color> panel: panel-base;
     out property<color> soft: dark ? #303740 : #e9eef4;
     out property<color> accent: dark ? #9bc6f5 : #164f91;
     out property<color> muted: dark ? #b8c3d0 : #495768;
     out property<color> line: dark ? #39424d : #e0e5eb;
+    private property<color> canvas:dark ? #181c22 : #f5f7fa;
+    // Controls animate their own tints. Animating their source palette as
+    // well would start a second transition on every frame.
+    animate canvas, panel {duration:150ms;easing:ease-out;}
     background: transparent;
     icon: @image-url("logo.svg");
-    Rectangle {width:100%;height:100%;background:root.dark ? #181c22 : #f5f7fa;border-radius:18px;border-width:1px;border-color:root.line;}
+    Rectangle {width:100%;height:100%;background:root.canvas;border-radius:18px;border-width:1px;border-color:root.line;}
     Image {x:23px;y:16px;width:29px;height:29px;source:@image-url("logo.svg");}
     Text {x:61px;y:15px;height:32px;text:"SZUT Link";font-size:20px;font-weight:700;color:root.ink;vertical-alignment:center;}
     callback drag-window(bool);
@@ -152,22 +243,33 @@ export component Desktop inherits Window {
         x:322px + i*42px;y:12px;width:36px;height:36px;border-radius:9px;
         background:hit.has-hover ? (i==1 ? #b83846 : root.soft) : transparent;
         property<color> stroke-ink: i==1 && hit.has-hover ? white : root.ink;
+        animate background, stroke-ink {duration:110ms;easing:ease-out;}
         if i==0: Rectangle {x:11px;y:17px;width:14px;height:2px;border-radius:1px;background:parent.stroke-ink;}
         if i==1: Path {x:12px;y:12px;width:12px;height:12px;stroke-width:1.8px;stroke-line-cap:round;stroke:parent.stroke-ink;commands:"M0 0L12 12M12 0L0 12";}
         hit := TouchArea { x:0;y:0;width:100%;height:100%;mouse-cursor:pointer;clicked=>{root.action(glyph,0);}}
     }
     home := Rectangle {
         visible: root.page == 0 && (!root.login || root.direct-available);
-        x:26px;y:64px;width:368px;height:nav.y - self.y;
+        x:root.inset + 8px * root.slide;y:64px;width:root.body-width;height:nav.y - self.y;
+        opacity:1 - 0.25 * abs(root.slide);
         property<length> node-columns: node-selector.width - 14px;
-        node-selector := Rectangle { x:24px;y:0;width:parent.width - 2 * self.x;height:54px;background:root.panel;border-radius:14px;border-width:1px;border-color:root.line;
+        node-selector := Rectangle {
+            x:0;y:0;width:100%;height:50px;background:root.panel;border-radius:14px;
+            border-width:1px;border-color:root.expanded || selector-hit.has-hover ? (root.dark ? #527498 : #a3c1e6) : root.line;
+            animate border-color {duration:140ms;easing:ease-out;}
             NodeRow {dark:root.dark;x:7px;width:home.node-columns;columns:home.node-columns;height:100%;peer:root.current;ink:root.ink;interactive:false;}
-            Text {
-                x:14px;width:24px;height:100%;horizontal-alignment:center;vertical-alignment:center;
-                font-family:"Segoe MDL2 Assets";font-size:18px;color:root.muted;text:"\u{e968}";
+            Image {
+                x:16px;y:15px;width:20px;height:20px;
+                source:@image-url("icons/node.svg");colorize:root.muted;
             }
-            Path { x:parent.width - 26px;y:24px;width:11px;height:6px;stroke:root.muted;stroke-width:1.8px;stroke-line-cap:round;commands:root.expanded ? "M0 6 L6 0 L12 6" : "M0 0 L6 6 L12 0"; }
-            TouchArea {
+            Path {
+                x:parent.width - 28px;y:22px;width:12px;height:6px;viewbox-width:12;viewbox-height:6;
+                stroke:root.muted;stroke-width:1.8px;stroke-line-cap:round;stroke-line-join:round;
+                property<float> tip:root.expanded ? 0 : 6;
+                animate tip {duration:150ms;easing:ease-out;}
+                MoveTo {x:0;y:6 - tip;} LineTo {x:6;y:tip;} LineTo {x:12;y:6 - tip;}
+            }
+            selector-hit := TouchArea {
                 x:0;y:0;width:100%;height:100%;mouse-cursor:pointer;
                 clicked => {
                     if root.expanded {
@@ -181,11 +283,10 @@ export component Desktop inherits Window {
         }
         power := Rectangle {
             visible:!root.login;
-            x:(parent.width - self.width) / 2;y:(node-selector.height + speed-chart.y - self.height) / 2;
+            x:(parent.width - self.width) / 2;y:(node-selector.height + speed-chart.y - self.height) / 2 - 6px * root.auth-slide;
             width:150px;height:150px;border-radius:75px;
-            background:root.enabled-now ? (root.dark ? #243d55 : #e0edff) : root.soft;
-            border-width:1px;border-color:root.connected ? #669ff680 : root.line;
-            animate background, border-color {duration:240ms;}
+            background:root.enabled-now ? (root.dark ? #223952 : #dceaff) : root.soft;
+            animate background {duration:220ms;easing:ease-out;}
             if root.link-state == LinkState.connecting && home.visible: Path {
                 width:100%;height:100%;viewbox-width:150;viewbox-height:150;
                 accessible-role:progress-indicator;
@@ -198,16 +299,17 @@ export component Desktop inherits Window {
                 }
             }
             Rectangle {
-                width:power-hit.pressed ? 124px : 128px;
-                animate width { duration:140ms;easing:ease-out; }
+                width:power-hit.pressed ? 122px : 128px;
+                animate width {duration:160ms;easing:cubic-bezier(0.2,0,0.2,1);}
                 height:self.width;x:(parent.width - self.width) / 2;y:self.x;
                 border-radius:self.width / 2;
-                background:root.connected ? (root.dark ? #345b81 : #245b95) : root.panel;
+                background:root.connected ? (root.dark ? #346795 : #2465ac) : root.panel;
                 animate background {duration:180ms;easing:ease-out;}
                 Path {
                     width:parent.width * 0.39;height:self.width + 2px;
                     x:(parent.width - self.width) / 2;y:(parent.height - self.height) / 2 - 1px;
                     stroke:root.link-state == LinkState.no-routes ? #d88c24 : root.connected ? (root.dark ? #c7dcf1 : white) : root.enabled-now || power-hit.has-hover ? root.accent : root.muted;
+                    animate stroke {duration:170ms;easing:ease-out;}
                     stroke-width:4px;stroke-line-cap:round;commands:"M25 1 V24 M12 7 A23 23 0 1 0 38 7";
                 }
             }
@@ -237,14 +339,16 @@ export component Desktop inherits Window {
                 }
             }
         }
-        speed-chart := Rectangle { y:parent.height - self.height - 78px;width:100%;height:126px;border-radius:16px;border-width:1px;border-color:root.line;background:root.panel;
+        speed-chart := Rectangle {
+            y:parent.height - self.height - 16px - 8px * root.auth-slide;
+            width:100%;height:186px;border-radius:16px;border-width:1px;border-color:root.line;background:root.panel;
             visible:!root.login;
             Text {
-                x:14px; y:8px; height:21px; text:"实时速率"; font-size:13px;
+                x:16px; y:11px; height:21px; text:"实时速率"; font-size:14px;
                 color:root.ink; font-weight:600; vertical-alignment:center;
             }
             HorizontalLayout {
-                x:78px; y:8px; width:parent.width - self.x - 14px; height:21px;
+                x:78px; y:11px; width:parent.width - self.x - 16px; height:21px;
                 alignment:end; spacing:14px;
                 Text {text:root.download-rate; color:root.download-color; font-size:12px; vertical-alignment:center;}
                 Text {text:root.upload-rate; color:root.upload-color; font-size:12px; vertical-alignment:center;}
@@ -259,49 +363,79 @@ export component Desktop inherits Window {
                 }
                 Rectangle { x:plot.x;y:0;width:plot.width;height:1px;background:root.line; }
             }
-            plot := Image {x:46px;y:36px;width:308px;height:78px;source:root.chart;image-fit:fill;}
-        }
-        for name[i] in ["连接时长","上行流量","下行流量"]: Rectangle {
-            visible:!root.login;
-            x:i * self.width;y:speed-chart.y + speed-chart.height + 16px;width:parent.width / 3;height:46px;
-            Text {y:0;text:name;color:root.muted;font-size:14px;horizontal-alignment:center;height:18px;}
-            Text {y:22px;text:root.metrics[i];color:root.ink;font-weight:600;font-size:15px;horizontal-alignment:center;}
+            plot := Image {x:48px;y:39px;width:308px;height:78px;source:root.chart;image-fit:fill;}
+            Rectangle {x:16px;y:124px;width:parent.width - 32px;height:1px;background:root.line;}
+            for name[i] in ["连接时长","上行流量","下行流量"]: Rectangle {
+                x:i * self.width;y:133px;width:parent.width / 3;height:43px;
+                if i>0: Rectangle {x:0;y:7px;width:1px;height:29px;background:root.line;}
+                Text {y:0;text:name;color:root.muted;font-size:13px;horizontal-alignment:center;height:18px;}
+                Text {y:20px;height:22px;text:root.metrics[i];font-family:"Segoe UI";color:root.ink;font-weight:600;font-size:16px;horizontal-alignment:center;}
+            }
         }
     }
-    if page == 0 && login : Rectangle {
-        x:28px;y:root.direct-available ? 130px : 90px;width:364px;height:nav.y - self.y;
-        Rectangle {y:0;height:50px;width:100%;background:root.soft;border-radius:14px;
-            HorizontalLayout {
-                width:100%; height:100%; padding:5px; spacing:6px;
-                for name[i] in ["扫码登录","手机登录","邮箱登录"]: Btn {
-                    horizontal-stretch:1; label:name; label-size:18px;
-                    enabled:root.scan-state != ScanState.verifying;
-                    fill:root.tab==i ? root.panel : transparent;
-                    ink:root.tab==i ? root.accent : root.muted;
-                    hit=>{root.action("tab",i);}
+    if page == 0 && login : login-page := Rectangle {
+        x:root.inset + 8px * root.slide;y:(root.direct-available ? 126px : 82px) + 6px * root.auth-slide;
+        width:root.body-width;height:nav.y - self.y;
+        opacity:1 - 0.25 * max(abs(root.slide),abs(root.auth-slide));
+        Rectangle {
+            y:0;height:50px;width:100%;background:root.soft;border-radius:14px;
+            tabs := ChoiceStrip {
+                x:5px;y:5px;width:parent.width - 10px;height:40px;
+                labels:["扫码登录","手机登录","邮箱登录"];
+                selected:root.pending-tab >= 0 ? root.pending-tab : root.tab;
+                highlight:root.panel;border-radius:10px;
+                enabled:root.scan-state != ScanState.verifying;
+                choose(i)=>{
+                    if i != 0 && root.tab != 0 && i != root.tab && !root.auth-busy {
+                        root.pending-tab=i;
+                    } else {
+                        root.pending-tab=-1;
+                        root.action("tab",i);
+                    }
+                }
+                for name[i] in tabs.labels: Text {
+                    x:i * tabs.step;width:tabs.cell-width;height:100%;
+                    text:name;font-size:18px;font-weight:600;
+                    horizontal-alignment:center;vertical-alignment:center;
+                    color:tabs.preview==i ? root.accent : root.muted;
                 }
             }
         }
-        if root.tab==0 : Rectangle {
-            y:root.direct-available ? 66px : 92px;x:(parent.width - self.width) / 2;
+        if root.tab==0 : scan-card := Rectangle {
+            y:root.direct-available ? 64px : 88px;x:(parent.width - self.width) / 2 + 8px * root.form-slide;
+            opacity:1 - 0.32 * abs(root.form-slide);
             width:root.qr-size;height:root.qr-size;border-radius:16px;clip:true;
             background:root.scan-state == ScanState.ready ? white : root.panel;
-            if root.scan-state == ScanState.loading || root.scan-state == ScanState.verifying : Spinner {
-                width:36px;height:36px;indeterminate:true;
+            property<float> confirmed:root.scan-state == ScanState.scanned ? 1 : 0;
+            animate confirmed {duration:180ms;easing:ease-out;}
+            if root.scan-state == ScanState.loading || root.scan-state == ScanState.verifying : Path {
+                // Keep the stroke and both round caps inside the fixed viewbox.
+                width:40px;height:40px;viewbox-width:40;viewbox-height:40;
                 x:(parent.width - self.width) / 2;
-                y:root.scan-state == ScanState.verifying ? 80px : (parent.height - self.height) / 2;
+                y:root.scan-state == ScanState.verifying ? 78px : (parent.height - self.height) / 2;
+                accessible-role:progress-indicator;
+                stroke:root.dark ? #83bcff : #1867bc;stroke-width:3px;stroke-line-cap:round;
+                property<angle> phase:mod(animation-tick(), 1s) / 1s * 360deg;
+                MoveTo {x:20 + 16 * cos(phase);y:20 + 16 * sin(phase);}
+                ArcTo {
+                    x:20 + 16 * cos(phase + 250deg);y:20 + 16 * sin(phase + 250deg);
+                    radius-x:16;radius-y:16;large-arc:true;sweep:true;
+                }
             }
             if root.scan-state == ScanState.verifying : Text {
                 y:134px;height:30px;text:"正在登录…";color:root.ink;font-size:18px;
                 horizontal-alignment:center;vertical-alignment:center;
             }
             if root.scan-state == ScanState.scanned : Rectangle {
-                width:100%;height:100%;
+                y:8px * (1 - scan-card.confirmed);width:100%;height:100%;
+                opacity:0.5 + 0.5 * scan-card.confirmed;
                 Rectangle {
                     x:(parent.width - self.width) / 2;y:48px;width:56px;height:56px;
                     border-radius:28px;background:root.dark ? #24413a : #e1f5ec;
                     Path {
-                        x:15px;y:19px;width:26px;height:18px;stroke-width:3.5px;
+                        width:18px + 8px * scan-card.confirmed;height:self.width * 0.7;
+                        x:(parent.width - self.width) / 2;y:(parent.height - self.height) / 2;
+                        stroke-width:3.5px;
                         stroke:root.dark ? #85d3b8 : #08765f;
                         stroke-line-cap:round;stroke-line-join:round;commands:"M0 9 L9 18 L26 0";
                     }
@@ -352,19 +486,23 @@ export component Desktop inherits Window {
             }
         }
         if root.tab==0 : Rectangle {
-            x:(parent.width - self.width) / 2;y:root.direct-available ? 320px : 346px;
+            x:(parent.width - self.width) / 2;y:root.direct-available ? 318px : 348px;
+            opacity:1 - 0.32 * abs(root.form-slide);
             height:42px;width:104px;
             for provider[i] in ["企业微信","微信"]: Rectangle {
                 x:i * 62px;width:42px;height:42px;border-radius:21px;
                 property<bool> selected:root.scan-provider==i;
-                background:self.selected ? (i==1 ? (root.dark ? #1b3c30 : #dff7ea) : (root.dark ? #223b58 : #e1efff)) : root.soft;
-                property<color> tint:self.selected ? (i==1 ? (root.dark ? #57dc94 : #0eaa60) : root.accent) : root.muted;
+                background:!self.selected ? root.soft
+                    : i==0 ? (root.dark ? #17365d : #dcecff) : (root.dark ? #1b3c30 : #dff7ea);
+                property<color> tint:!self.selected ? root.muted
+                    : i==0 ? (root.dark ? #489dff : #1672ed) : (root.dark ? #57dc94 : #0eaa60);
+                animate background, tint {duration:150ms;easing:ease-out;}
                 Image {
                     x:8px;y:8px;width:26px;height:26px;
                     source:i==0 ? @image-url("wecom.svg") : @image-url("wechat.svg");
                     colorize:parent.tint;
                 }
-                pick := TouchArea {
+                TouchArea {
                     width:100%;height:100%;
                     enabled:!parent.selected && root.scan-state != ScanState.verifying;
                     mouse-cursor:self.enabled ? pointer : default;
@@ -372,28 +510,29 @@ export component Desktop inherits Window {
                     accessible-label:provider + (parent.selected ? "登录，已选中" : "登录");
                     accessible-action-default => {if self.enabled {root.action("provider",i);}}
                     clicked=>{if self.enabled {root.action("provider",i);}}
-                    Rectangle {
-                        width:100%;height:100%;border-radius:21px;
-                        background:!pick.enabled ? transparent : pick.pressed ? #5982ac25 : pick.has-hover ? #5982ac16 : transparent;
-                    }
                 }
             }
         }
-        if root.tab!=0 : Rectangle {x:32px;y:110px;width:300px;height:268px;
-            property<bool> editable: !root.secret && !root.auth-busy;
-            LineEdit {
-                font-size:18px;y:0;width:100%;height:48px;text<=>root.account;
-                read-only:!parent.editable;placeholder-text:root.tab==1 ? "手机号" : "邮箱地址";
+        if root.tab!=0 : Rectangle {
+            x:18px + 8px * root.form-slide + (root.tab==1 ? -28px : 28px) * root.form-exit;
+            y:114px;width:parent.width - 36px;height:260px;
+            opacity:(1 - root.form-exit) * (1 - 0.32 * abs(root.form-slide));
+            property<bool> editable: !root.secret && !root.auth-busy && root.pending-tab < 0;
+            Field {
+                y:0;width:100%;height:48px;text<=>root.account;
+                line:root.line;accent:root.accent;
+                read-only:!parent.editable;hint:root.tab==1 ? "手机号" : "邮箱地址";
                 edited => { root.code-state = CodeState.idle; }
                 accepted => { if root.can-submit && !root.secret { root.action("submit",0); } }
             }
-            if !root.secret : LineEdit {
-                font-size:18px;x:0;y:66px;width:178px;height:48px;text<=>root.answer;
-                read-only:root.auth-busy;placeholder-text:"验证码";
+            if !root.secret : Field {
+                x:0;y:66px;width:parent.width - 138px;height:48px;text<=>root.answer;
+                line:root.line;accent:root.accent;
+                read-only:!parent.editable;hint:"验证码";
                 accepted => { if root.can-submit { root.action("submit",0); } }
             }
             if !root.secret : Btn {
-                x:184px;y:66px;width:116px;height:48px;label-size:18px;
+                x:parent.width - self.width;y:66px;width:128px;height:48px;label-size:17px;
                 label:root.code-state == CodeState.sending ? "发送中…" :
                       root.code-state == CodeState.sent ? "已发送" :
                       root.code-state == CodeState.resend ? "重新发送" : "获取验证码";
@@ -406,10 +545,10 @@ export component Desktop inherits Window {
                 x:10px;y:66px;height:48px;vertical-alignment:center;
                 text:"验证码已提交";font-size:18px;color:root.muted;
             }
-            if root.secret : LineEdit {
-                y:132px;width:100%;height:48px;font-size:18px;input-type:password;
-                text<=>root.activation-password;placeholder-text:"统一身份认证密码";
-                enabled:!root.auth-busy;accepted=>{if root.can-submit {root.action("submit",0);}}
+            if root.secret : Field {
+                y:132px;width:100%;height:48px;password:true;line:root.line;accent:root.accent;
+                text<=>root.activation-password;hint:"统一身份认证密码";
+                read-only:root.auth-busy || root.pending-tab >= 0;accepted=>{if root.can-submit {root.action("submit",0);}}
             }
             Btn {y:root.secret ? 208px : 142px;height:50px;width:100%;label-size:21px;
                 property<bool> pending: root.auth-busy && root.code-state != CodeState.sending;
@@ -423,36 +562,28 @@ export component Desktop inherits Window {
         }
     }
     if page==1 : Rectangle {
-        x:22px; y:58px; width:376px; height:nav.y - self.y - 22px;
+        x:root.inset + 8px * root.slide;y:62px;width:root.body-width;height:nav.y - self.y - 16px;
+        opacity:1 - 0.25 * abs(root.slide);
         log-toolbar := HorizontalLayout {
-            x:0; y:0; width:100%; height:28px; padding-left:4px; spacing:8px;
+            x:0;y:0;width:100%;height:30px;spacing:8px;
             Text {
-                text:"日志"; color:root.ink; font-size:16px; font-weight:700;
+                text:"日志"; color:root.ink; font-size:18px; font-weight:700;
                 horizontal-stretch:1; horizontal-alignment:left; vertical-alignment:center;
             }
-            for caption[i] in ["复制", "打开日志"]: Rectangle {
-                width:i == 0 ? 56px : 80px; height:28px;
-                border-radius:8px; background:root.soft;
-                Rectangle {
-                    width:100%; height:100%; border-radius:8px;
-                    background:tool-touch.pressed ? #5982ac25 : tool-touch.has-hover ? #5982ac16 : transparent;
-                }
-                Text {
-                    text:i == 0 && root.copied ? "已复制" : caption; color:root.accent; font-size:14px; font-weight:600;
-                    horizontal-alignment:center; vertical-alignment:center;
-                }
-                tool-touch := TouchArea {
-                    x:0; y:0; width:100%; height:100%; mouse-cursor:pointer;
-                    clicked => { root.action(i == 0 ? "copy" : "open-log", 0); }
-                }
+            for title[i] in ["复制", "打开日志"]: Btn {
+                width:i == 0 ? 62px : 82px;height:30px;label-size:14px;
+                border-radius:9px;fill:root.soft;
+                label:i == 0 && root.copied ? "已复制" : title;
+                ink:i == 0 && root.copied ? root.upload-color : root.accent;
+                hit=>{root.action(i == 0 ? "copy" : "open-log",0);}
             }
         }
         log-frame := Rectangle {
-            x:0; y:log-toolbar.height + 10px; width:100%; height:parent.height - self.y;
+            x:0; y:log-toolbar.height + 14px; width:100%; height:parent.height - self.y;
             background:root.panel; border-radius:16px; border-width:1px; border-color:root.line;
         }
         log-list := ListView {
-            x:7px; y:log-frame.y + 12px; width:parent.width - 14px; height:parent.height - self.y - 12px;
+            x:1px; y:log-frame.y + 12px; width:log-frame.width - 2px; height:parent.height - self.y - 12px;
             horizontal-scrollbar-policy: as-needed;
             private property<length> widest:0px;
             content-width:max(self.visible-width,self.widest);
@@ -477,7 +608,7 @@ export component Desktop inherits Window {
                     + (i == root.logs.length - 1 && log-list.widest > log-list.visible-width ? 14px : 0px);
                 background:mod(i, 2) == 0 ? (root.dark ? #2b323b : #eef3f9) : root.panel;
                 stamp := Text {
-                    x:8px; y:2px; width:58px; font-size:13px;
+                    x:14px; y:2px; width:58px; font-size:13px;
                     text:entry.timestamp; color:root.dark ? #a1b1c4 : #52647a;
                     horizontal-alignment:left; vertical-alignment:top;
                 }
@@ -494,48 +625,97 @@ export component Desktop inherits Window {
         }
     }
     if page==2 : settings := Rectangle {
-        x:24px;y:58px;width:372px;height:nav.y - self.y;
-        property<length> spacing:12px;
-        property<length> row-step:theme-card.height + self.spacing;
+        x:root.inset + 8px * root.slide;y:62px;width:root.body-width;height:nav.y - self.y;
+        opacity:1 - 0.25 * abs(root.slide);
         settings-toolbar := HorizontalLayout {
-            x:-2px;y:0;width:parent.width + 4px;height:28px;padding-left:4px;
+            x:0;y:0;width:100%;height:30px;
             Text {
-                text:"设置";color:root.ink;font-size:16px;font-weight:700;
+                text:"设置";color:root.ink;font-size:18px;font-weight:700;
                 horizontal-stretch:1;horizontal-alignment:left;vertical-alignment:center;
             }
-            Btn {width:80px;height:28px;border-radius:8px;label:"退出登录";label-size:14px;
+            Btn {width:82px;height:30px;border-radius:9px;label:"退出登录";label-size:14px;
                 fill:root.soft;ink:root.accent;hit=>{root.action("logout",0);}}
         }
-        theme-card := Rectangle {x:0;y:settings-toolbar.height + 10px;width:100%;height:46px;background:root.panel;border-width:1px;border-color:root.line;border-radius:12px;
-            Text {x:14px;y:0;height:100%;text:"主题";vertical-alignment:center;color:root.ink;}
-        }
-        Rectangle {x:230px;y:theme-card.y + (theme-card.height - self.height) / 2;width:130px;height:34px;border-radius:12px;background:root.soft;
-            for sym[i] in ["light","dark","system"]: Rectangle {
-                x:3px + i*42px;y:3px;width:40px;height:28px;
-                property<color> tint: root.theme==i ? root.accent : root.muted;
-                background:root.theme==i ? root.panel : transparent;border-radius:9px;
-                if i==0: Path {x:11px;y:5px;width:18px;height:18px;stroke:parent.tint;stroke-width:1.6px;stroke-line-cap:round;commands:"M12 1 V3 M12 21 V23 M1 12 H3 M21 12 H23 M4 4 L6 6 M18 18 L20 20 M20 4 L18 6 M6 18 L4 20 M18 12 A6 6 0 1 1 6 12 A6 6 0 1 1 18 12";}
-                if i==1: Path {x:11px;y:5px;width:18px;height:18px;stroke:parent.tint;stroke-width:1.6px;commands:"M10 2 A10 10 0 1 0 22 14 A10 10 0 0 1 10 2 Z";}
-                if i==2: Path {x:10px;y:6px;width:20px;height:16px;stroke:parent.tint;stroke-width:1.6px;commands:"M1 1 H23 V16 H1 Z M12 16 V21 M6 21 H18";}
-                TouchArea { x:0;y:0;width:100%;height:100%;mouse-cursor:pointer;clicked=>{root.action("theme",i);}}
+        theme-card := Rectangle {
+            y:settings-toolbar.height + 14px;width:100%;height:62px;
+            background:root.panel;border-width:1px;border-color:root.line;border-radius:14px;
+            Image {
+                x:16px;y:21px;width:20px;height:20px;
+                source:@image-url("icons/theme.svg");colorize:root.muted;
+            }
+            Text {x:48px;height:100%;text:"主题";vertical-alignment:center;color:root.ink;}
+            Rectangle {
+                x:parent.width - self.width - 14px;y:13px;width:130px;height:36px;
+                border-radius:11px;background:root.soft;
+                themes := ChoiceStrip {
+                    x:3px;y:3px;width:parent.width - 6px;height:30px;gap:2px;
+                    labels:["浅色","深色","跟随系统"];selected:root.theme;
+                    highlight:root.panel;border-radius:9px;
+                    choose(i)=>{root.action("theme",i);}
+                    for sym[i] in themes.labels: Image {
+                        x:i * themes.step + (themes.cell-width - self.width) / 2;y:5px;width:20px;height:20px;
+                        source:i==0 ? @image-url("icons/light.svg") : i==1 ? @image-url("icons/dark.svg") : @image-url("icons/system.svg");
+                        colorize:themes.preview==i ? root.accent : root.muted;
+                    }
+                }
             }
         }
-        for label[i] in ["开机自启","显示托盘图标","自动更新","记忆上次连接状态"]:Rectangle {
-            x:0;y:theme-card.y + (i + 1)*settings.row-step;width:100%;height:theme-card.height;background:root.panel;border-width:1px;border-color:root.line;border-radius:12px;
-            Text {x:14px;y:0;height:100%;text:label;color:root.ink;vertical-alignment:center;}
-            Rectangle {x:316px;y:12px;width:40px;height:23px;border-radius:12px;background:root.dark ? (root.flags[i] ? #335777 : #353d48) : (root.flags[i] ? #245b95 : #687688);
-                Rectangle {x:root.flags[i] ? 20px : 3px;y:3px;width:17px;height:17px;border-radius:9px;background:root.dark ? (root.flags[i] ? #b0cce4 : #9daaba) : #ffffff;animate x {duration:120ms;}}
-                TouchArea {x:0;y:0;width:100%;height:100%;mouse-cursor:pointer;clicked=>{root.action("flag",i);}}
+        options := Rectangle {
+            property<length> row-height:58px;
+            y:theme-card.y + theme-card.height + 14px;width:100%;height:4 * row-height;
+            background:root.panel;border-width:1px;border-color:root.line;border-radius:14px;
+            for label[i] in ["开机自启","启用托盘图标","自动更新","记忆上次连接状态"]: Rectangle {
+                y:i * options.row-height;width:100%;height:options.row-height;
+                if i>0: Rectangle {x:48px;y:0;width:parent.width - 64px;height:1px;background:root.line;}
+                Image {
+                    x:16px;y:19px;width:20px;height:20px;colorize:root.muted;
+                    source:i==0 ? @image-url("icons/power.svg") : i==1 ? @image-url("icons/tray.svg")
+                        : i==2 ? @image-url("icons/update.svg") : @image-url("icons/history.svg");
+                }
+                Text {x:48px;height:100%;text:label;color:root.ink;vertical-alignment:center;}
+                Rectangle {
+                    x:parent.width - self.width - 16px;y:17px;width:42px;height:24px;border-radius:12px;
+                    background:root.flags[i] ? (root.dark ? #77b5f8 : #2465ac) : (root.dark ? #485363 : #8896a8);
+                    animate background {duration:170ms;easing:ease-out;}
+                    Rectangle {
+                        width:toggle.pressed ? 21px : 18px;height:18px;
+                        x:root.flags[i] ? (toggle.pressed ? 18px : 21px) : 3px;y:3px;border-radius:9px;
+                        background:root.dark && root.flags[i] ? #152d49 : #ffffff;
+                        animate width {duration:90ms;easing:ease-out;}
+                        animate x, background {duration:170ms;easing:cubic-bezier(0.2,0,0.2,1);}
+                    }
+                    toggle := TouchArea {
+                        width:100%;height:100%;mouse-cursor:pointer;
+                        accessible-role:checkbox;accessible-label:label;accessible-checked:root.flags[i];
+                        clicked=>{root.action("flag",i);}
+                        accessible-action-default=>{root.action("flag",i);}
+                    }
+                }
             }
         }
     }
-    nav := Rectangle {y:parent.height - self.height;height:60px;width:100%;background:root.panel;border-bottom-left-radius:18px;border-bottom-right-radius:18px;
+    nav := Rectangle {
+        y:parent.height - self.height;height:60px;width:100%;background:root.panel;
+        border-bottom-left-radius:18px;border-bottom-right-radius:18px;
         Rectangle {x:0;y:0;height:1px;width:100%;background:root.line;}
-        for name[i] in ["首页","日志","设置"]:Btn {
-            x:12px + i*134px;y:9px;width:128px;height:42px;label:name;label-size:18px;
-            glyph:i==0 ? @image-url("home.svg") : i==1 ? @image-url("logs.svg") : @image-url("settings.svg");
-            ink:i==root.page ? root.accent : root.muted;fill:i==root.page ? #6595ce20 : transparent;
-            hit=>{root.page=i;root.action("page",i);}
+        pages := ChoiceStrip {
+            x:12px;y:9px;width:parent.width - 24px;height:42px;
+            labels:["首页","日志","设置"];selected:root.page;
+            border-radius:11px;highlight:root.dark ? #29394d : #e6effb;
+            choose(i)=>{root.page=i;root.action("page",i);}
+            for name[i] in pages.labels: Rectangle {
+                x:i * pages.step;width:pages.cell-width;height:100%;
+                property<color> tint:pages.preview==i ? root.accent : root.muted;
+                Image {
+                    x:(parent.width - 62px) / 2;y:11px;width:20px;height:20px;
+                    source:i==0 ? @image-url("icons/home.svg") : i==1 ? @image-url("icons/logs.svg") : @image-url("icons/settings.svg");
+                    colorize:parent.tint;
+                }
+                Text {
+                    x:26px;width:parent.width - self.x;text:name;color:parent.tint;
+                    font-size:18px;font-weight:600;horizontal-alignment:center;vertical-alignment:center;
+                }
+            }
         }
     }
 }

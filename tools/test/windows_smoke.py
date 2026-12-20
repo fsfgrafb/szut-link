@@ -11,6 +11,43 @@ from contextlib import chdir
 from pathlib import Path
 
 
+def probe_worker(binary):
+    # One slow handshake must not block measurements of the working node.
+    with socket.socket() as slow:
+        slow.bind(("127.0.0.1", 0))
+        slow.listen()
+        port = slow.getsockname()[1]
+        Path("probes.toml").write_text(
+            'probe_timeout_secs=2\n[[nodes]]\nname="fast"\naddress="127.0.0.1"\n'
+            f'[[nodes]]\nname="slow"\naddress="127.0.0.1:{port}"\n'
+        )
+        with subprocess.Popen([binary, "-c", "probes.toml", "probe-worker"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+            deadline = threading.Timer(12, proc.kill)
+            deadline.start()
+            try:
+                proc.stdin.write("1 1\n2 0\n")
+                proc.stdin.flush()
+                seq, ms = proc.stdout.readline().split()
+                assert seq == "2" and ms.isdecimal()
+                proc.stdin.write("cancel 1\n3 1\n4 0\n")
+                proc.stdin.flush()
+                seq, ms = proc.stdout.readline().split()
+                assert seq == "4" and ms.isdecimal()
+                assert proc.stdout.readline().split() == ["3", "timeout"]
+                proc.stdin.write("5 0\n")
+                proc.stdin.flush()
+                seq, ms = proc.stdout.readline().split()
+                assert seq == "5" and ms.isdecimal()
+                proc.stdin.close()
+                assert proc.wait(3) == 0
+            finally:
+                deadline.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+    print("Reusable probe worker, concurrency, cancellation, timeout and EOF OK")
+
+
 def reflect(ws):
     # Terminate flows here: dialing the test /32 on this host would loop into Wintun.
     hello = ws.recv(timeout=5)
@@ -61,6 +98,7 @@ with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
     try:
         time.sleep(0.5)
         subprocess.run([*args, "probe"], check=True, timeout=15)
+        probe_worker(exe)
         if "--probe-only" not in sys.argv:
             from websockets.sync.server import serve
 
@@ -72,7 +110,7 @@ with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
                 config.read_text().replace("127.0.0.1", f"127.0.0.1:{port}")
             )
             child = subprocess.Popen(
-                [base / "szut-link-gui.exe", "--smoke", "--tun", "--wait-for-traffic"]
+                [base / "szut-link-smoke.exe", "--smoke", "--tun", "--wait-for-traffic"]
             )
             try:
                 for _ in range(80):

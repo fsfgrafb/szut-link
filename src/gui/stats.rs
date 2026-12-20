@@ -6,6 +6,7 @@ type Samples = [[u64; 2]; 60];
 pub struct Stats {
     history: std::collections::VecDeque<(Instant, u64, u64)>,
     pub since: Option<Instant>,
+    pub sampled: bool,
     duration: u64,
     totals: [u64; 2],
     displayed: Option<Samples>,
@@ -21,16 +22,42 @@ fn amount(bytes: u64) -> String {
         format!("{:.1} KiB", bytes as f64 / 1024.)
     }
 }
+fn clock(t: u64) -> slint::SharedString {
+    format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60).into()
+}
 impl Stats {
+    pub fn ready(&mut self, now: Instant) {
+        self.since.get_or_insert(now);
+    }
+
+    fn elapsed(&self, now: Instant) -> u64 {
+        self.since.map_or(self.duration, |start| {
+            now.saturating_duration_since(start).as_secs()
+        })
+    }
+
+    // Use the existing UI poll, independent of irregular traffic reports.
+    // Only touch the clock row when the displayed second actually changes.
+    pub fn tick(&mut self, w: &Desktop, now: Instant) {
+        let seconds = self.elapsed(now);
+        if self.duration != seconds {
+            self.duration = seconds;
+            w.get_metrics().set_row_data(0, clock(seconds));
+        }
+    }
+
     pub fn disconnected(&mut self) {
-        if self.since.take().is_some()
+        let now = Instant::now();
+        self.duration = self.elapsed(now);
+        self.since = None;
+        if std::mem::take(&mut self.sampled)
             && self
                 .history
                 .back()
                 .is_some_and(|&(_, u, d)| u != 0 || d != 0)
         {
             // Keep the last real sample, including on an immediate reconnect.
-            self.record(Instant::now(), 0, 0);
+            self.record(now, 0, 0);
         }
     }
 
@@ -93,21 +120,24 @@ impl Stats {
         // A background report represents an interval average, not a burst
         // preceded by four seconds of no traffic. Count its bytes only once.
         let span = n(6).clamp(1, 60);
+        if self.since.is_none() {
+            // A first report can also establish readiness if the event was missed.
+            self.ready(now.checked_sub(Duration::from_secs(span)).unwrap_or(now));
+        }
+        self.sampled = true;
         let up = n(0);
         let down = n(1);
         for age in (0..span).rev() {
             if let Some(at) = now.checked_sub(Duration::from_secs(age)) {
-                self.since.get_or_insert(at);
                 self.record(at, up, down);
             }
         }
-        self.duration = self.since.unwrap_or(now).elapsed().as_secs();
         self.totals[0] += n(3);
         self.totals[1] += n(4);
     }
     pub fn rates(&self, w: &Desktop) {
-        let (u, d) = match (self.since, self.history.back()) {
-            (Some(_), Some((_, u, d))) => (*u, *d),
+        let (u, d) = match (self.sampled, self.history.back()) {
+            (true, Some((_, u, d))) => (*u, *d),
             _ => (0, 0),
         };
         w.set_download_rate(format!("↓ {}/s", amount(d)).into());
@@ -122,19 +152,19 @@ impl Stats {
         self.refresh(w);
     }
     pub fn refresh(&mut self, w: &Desktop) {
-        let t = self.duration;
+        let now = Instant::now();
+        self.duration = self.elapsed(now);
         w.set_metrics(model(vec![
-            format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60).into(),
+            clock(self.duration),
             amount(self.totals[0]).into(),
             amount(self.totals[1]).into(),
         ]));
-        let now = Instant::now();
         // On restore, keep the last complete background interval at the
         // right edge until the next report covers the pending partial one.
         let end = match self.history.back() {
             Some(&(at, _, _))
                 if self.displayed.is_none()
-                    && self.since.is_some()
+                    && self.sampled
                     && now.duration_since(at) < Duration::from_millis(5500) =>
             {
                 at
@@ -174,6 +204,7 @@ impl Stats {
             },
         );
     }
+    #[cfg(feature = "gui-smoke")]
     pub fn preview(&mut self, w: &Desktop) {
         let now = Instant::now();
         self.history.clear();

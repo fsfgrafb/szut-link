@@ -1,3 +1,4 @@
+pub use crate::config::state_dir;
 use chrono::Local;
 use std::{
     fs,
@@ -8,19 +9,6 @@ use std::{
 static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 const LIMIT: u64 = 16 * 1024 * 1024;
 
-pub fn state_dir(app: &str) -> PathBuf {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(
-                std::env::var_os("HOME")
-                    .or_else(|| std::env::var_os("USERPROFILE"))
-                    .unwrap_or_else(|| ".".into()),
-            )
-            .join(".local/state")
-        });
-    base.join(app)
-}
 pub fn init(app: &str) {
     let dir = std::env::var_os("LOGS_DIRECTORY")
         .map(PathBuf::from)

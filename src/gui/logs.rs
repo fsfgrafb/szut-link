@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(tone("暂时无法续期，将重试"), LogTone::Warning);
         assert_eq!(tone("无法创建 Wintun 网卡"), LogTone::Error);
         assert_eq!(
-            tone("自动更新：GitHub 请求过于频繁（HTTP 429）"),
+            tone("自动更新：GitHub 请求过于频繁，HTTP 429"),
             LogTone::Warning
         );
     }

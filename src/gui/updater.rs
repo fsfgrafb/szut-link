@@ -63,11 +63,11 @@ fn failure_message(code: Option<i32>) -> String {
         Some(14) => "更新包签名、版本或校验值不符，已拒绝安装".into(),
         Some(15) => "访问 GitHub 超时".into(),
         Some(16) => "GitHub 安全连接验证失败".into(),
-        Some(403) => "GitHub 拒绝访问或请求达到限额（HTTP 403）".into(),
-        Some(404) => "找不到 GitHub 发布版本或更新文件（HTTP 404）".into(),
-        Some(429) => "GitHub 请求过于频繁（HTTP 429）".into(),
-        Some(status @ 400..=599) => format!("GitHub 请求失败（HTTP {status}）"),
-        Some(status) => format!("Windows PowerShell 检查失败（退出码 {status}）"),
+        Some(403) => "GitHub 拒绝访问或请求达到限额，HTTP 403".into(),
+        Some(404) => "找不到 GitHub 发布版本或更新文件，HTTP 404".into(),
+        Some(429) => "GitHub 请求过于频繁，HTTP 429".into(),
+        Some(status @ 400..=599) => format!("GitHub 请求失败，HTTP {status}"),
+        Some(status) => format!("Windows PowerShell 检查失败，退出码 {status}"),
         None => "无法启动 Windows PowerShell".into(),
     }
 }
@@ -110,18 +110,18 @@ pub fn start(app: &App) -> bool {
     }
     let home = app.cfg.path.parent().unwrap().to_owned();
     let stage = home.join(".szut-update");
-    let tx = app.tx.clone();
+    let tx = app.update_tx.clone();
     if stage.join("ready").is_file() && !env::args().any(|a| a == "--updated") {
         if handoff(command("apply", &home)) {
             return true;
         }
-        let _ = tx.send(Event::Update("更新准备失败，保留当前版本".into()));
+        let _ = tx.send("更新准备失败，保留当前版本".into());
         return false;
     }
     let retry = app.state.join("update-check-failed");
     thread::spawn(move || {
         if fs::remove_file(stage.join("warning")).is_ok() {
-            let _ = tx.send(Event::Update("更新未安装，保留当前版本".into()));
+            let _ = tx.send("更新未安装，保留当前版本".into());
             let _ = fs::write(&retry, b"");
             return;
         }
@@ -140,10 +140,7 @@ pub fn start(app: &App) -> bool {
         } else {
             let _ = fs::write(retry, b"");
         }
-        let _ = tx.send(Event::Update(check_message(
-            code,
-            stage.join("ready").is_file(),
-        )));
+        let _ = tx.send(check_message(code, stage.join("ready").is_file()));
     });
     false
 }

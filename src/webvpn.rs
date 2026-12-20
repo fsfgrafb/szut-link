@@ -58,7 +58,8 @@ const CAS: &str = "/https/77726476706e69737468656265737421f3f652d2342a7d44300d8d
 const PROBE: &str = "/http/77726476706e69737468656265737421a1a70fcd7f7e3b02305adbf5/";
 const TICKET: &str = "wengine_vpn_ticketwebvpn_szut_edu_cn";
 
-fn ticket(header: &str) -> Result<String> {
+/// Extract just the validated session cookie without constructing an HTTP client.
+pub fn ticket(header: &str) -> Result<String> {
     let value = header
         .split(';')
         .map(str::trim)

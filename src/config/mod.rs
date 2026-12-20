@@ -65,12 +65,33 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[cfg(all(windows, any(feature = "gui", feature = "webvpn")))]
-const CLIENT_DEFAULT: &str =
-    "[[nodes]]\nname = '主节点'\naddress = '10.18.47.77'\nvia = 'webvpn'\n";
-#[cfg(not(all(windows, any(feature = "gui", feature = "webvpn"))))]
-const CLIENT_DEFAULT: &str = "[[nodes]]\nname = '主节点'\naddress = '10.18.47.77'\n";
+fn client_default() -> String {
+    let via = if cfg!(all(windows, any(feature = "gui", feature = "webvpn"))) {
+        "\nvia = 'webvpn'"
+    } else {
+        ""
+    };
+    format!(
+        "[[nodes]]\nname = '主节点'\naddress = '10.18.47.77'{via}\n\n\
+         [[nodes]]\nname = '备用节点'\naddress = '10.18.47.67'{via}\n"
+    )
+}
+
 const SERVER_DEFAULT: &str = "listen = '0.0.0.0:8898'\nudp_idle_secs = 150\n";
+
+pub fn state_dir(app: &str) -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .unwrap_or_else(|| ".".into()),
+            )
+            .join(".local/state")
+        });
+    base.join(app)
+}
 
 fn installed(dir: &Path) -> bool {
     cfg!(target_os = "linux") && matches!(dir.to_str(), Some("/usr/bin" | "/usr/local/bin"))
@@ -105,7 +126,7 @@ pub fn client_path() -> anyhow::Result<PathBuf> {
         dir.join("client.toml")
     };
     if !file.try_exists()? {
-        create_default(&file, CLIENT_DEFAULT)?;
+        create_default(&file, &client_default())?;
     }
     Ok(file)
 }
@@ -128,6 +149,27 @@ pub fn server_text() -> anyhow::Result<String> {
     Ok(fs::read_to_string(file)?)
 }
 
+#[cfg(any(feature = "client", feature = "gui"))]
+#[test]
+fn default_client_nodes() {
+    use client::{Access, Config};
+
+    let config = Config::parse_settings(&client_default()).unwrap();
+    let primary = config.select(None, None).unwrap();
+    let backup = config.select(Some("备用节点"), None).unwrap();
+    assert_eq!(config.nodes.len(), 2);
+    assert_eq!(primary.name, "主节点");
+    assert_eq!(primary.address, "10.18.47.77");
+    assert_eq!(backup.address, "10.18.47.67");
+    let via = if cfg!(all(windows, any(feature = "gui", feature = "webvpn"))) {
+        Access::Webvpn
+    } else {
+        Access::Direct
+    };
+    assert_eq!(primary.via, via);
+    assert_eq!(backup.via, via);
+}
+
 #[test]
 fn preserve_existing_config() {
     let file = std::env::temp_dir().join(format!("szut-test-{}-config", std::process::id()));
@@ -135,7 +177,7 @@ fn preserve_existing_config() {
         .unwrap()
         .write_all(b"nodes=[]")
         .unwrap();
-    create_default(&file, CLIENT_DEFAULT).unwrap();
+    create_default(&file, &client_default()).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), "nodes=[]");
     fs::remove_file(file).unwrap();
     let server = Server::parse(SERVER_DEFAULT).unwrap();
