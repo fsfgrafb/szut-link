@@ -1,6 +1,11 @@
 name: Mirror release to Gitee
 on:
   workflow_dispatch:
+    inputs:
+      repair:
+        description: 'Repair missing Gitee attachments from GitHub (only if Gitee Go has stopped)'
+        type: boolean
+        default: false
   workflow_call:
     secrets:
       GITEE_TOKEN:
@@ -14,16 +19,17 @@ jobs:
   sync:
     if: github.ref == 'refs/heads/main' && github.repository == 'fsfgrafb/szut-link'
     runs-on: macos-15
-    timeout-minutes: 55
+    timeout-minutes: ${{ inputs.repair && 55 || 5 }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - if: inputs.repair
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Mirror main and the latest published version
+      - name: Sync the release tag and main for Gitee Go
         env:
           GH_TOKEN: ${{ github.token }}
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
@@ -31,18 +37,31 @@ jobs:
           set -euo pipefail
           test -n "$GITEE_TOKEN"
           repo=fsfgrafb/szut-link
-          gh api "repos/$repo/releases/latest" > "$RUNNER_TEMP/release.json"
-          tag=$(jq -r .tag_name "$RUNNER_TEMP/release.json")
+          tag=$(gh api "repos/$repo/releases/latest" --jq .tag_name)
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           git merge-base --is-ancestor "$tag" HEAD
           export GIT_ASKPASS="$RUNNER_TEMP/gitee-askpass"
           printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$GITEE_TOKEN"' > "$GIT_ASKPASS"
           chmod 700 "$GIT_ASKPASS"
-          for attempt in 1 2 3; do
-            git -c credential.helper= -c http.version=HTTP/1.1 -c http.lowSpeedLimit=128 -c http.lowSpeedTime=45 push \
-              "https://fsfgrafb@gitee.com/$repo.git" HEAD:main "refs/tags/$tag" && break
-            if [ "$attempt" = 3 ]; then exit 1; fi
-            sleep 5
+          # Gitee Go listens for pushes to main. Make the tag available first.
+          for ref in "refs/tags/$tag" HEAD:main; do
+            for attempt in 1 2 3; do
+              git -c credential.helper= -c http.version=HTTP/1.1 -c http.lowSpeedLimit=128 -c http.lowSpeedTime=45 push \
+                "https://fsfgrafb@gitee.com/$repo.git" "$ref" && break
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              sleep 5
+            done
           done
+      - name: Manually repair incomplete attachments
+        if: github.event_name == 'workflow_dispatch' && inputs.repair
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$RUNNER_TEMP/release.json"
+          tag=$(jq -r .tag_name "$RUNNER_TEMP/release.json")
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git merge-base --is-ancestor "$tag" HEAD
           gh release download "$tag" --dir "$RUNNER_TEMP/assets"
           python3 tools/build/gitee.py "$RUNNER_TEMP"

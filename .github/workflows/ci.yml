@@ -135,6 +135,10 @@ jobs:
           set -euo pipefail
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -Fxq "  LINK_VERSION: '$version'" .workflow/gitee-release.yml || {
+            echo "::error::Update LINK_VERSION in .workflow/gitee-release.yml to match Cargo.toml"
+            exit 1
+          }
           tag="v$version"
           if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
             echo "A newer commit is being tested. Skip this release."

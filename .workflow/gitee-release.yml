@@ -1,0 +1,61 @@
+version: '1.0'
+name: gitee-release
+displayName: gitee-release
+triggers:
+  trigger: auto
+  push:
+    branches:
+      precise:
+        - main
+    paths:
+      precise:
+        - Cargo.toml
+variables:
+  LINK_VERSION: '1.0.1'
+stages:
+  - name: fetch
+    displayName: 拉取 GitHub 正式版
+    strategy: naturally
+    trigger: auto
+    executor: []
+    steps:
+      - step: execute@docker
+        name: download
+        displayName: 下载并核对六个附件
+        certificate: ''
+        image: docker.io/library/python:3.12-slim
+        command:
+          - python3 tools/build/gitee_pull.py "${LINK_VERSION}"
+        artifacts:
+          - name: VERIFIED_RELEASE
+            path:
+              - dist/gitee/
+        strategy:
+          retry: '0'
+          stepTimeout: 10
+  - name: publish
+    displayName: 发布到 Gitee
+    strategy: naturally
+    trigger: auto
+    executor: []
+    steps:
+      - step: release@gitee
+        name: release
+        displayName: 发布已校验的附件
+        releaseName: SZUT Link v${LINK_VERSION}
+        tagName: v${LINK_VERSION}
+        description: dist/gitee/notes.md
+        upstreamArtifact:
+          - VERIFIED_RELEASE
+        assertFiles:
+          - dist/gitee/szut-link-gui.exe
+          - dist/gitee/szut-link.exe
+          - dist/gitee/szut-link-server.exe
+          - dist/gitee/szut-link_${LINK_VERSION}_amd64.deb
+          - dist/gitee/szut-link-server_${LINK_VERSION}_amd64.deb
+          - dist/gitee/release.sig
+        prerelease: false
+        allowUpdate: false
+        strategy:
+          retry: '0'
+          stepTimeout: 5
