@@ -19,7 +19,7 @@
 以下安装命令以 amd64 为例，版本号请按下载的文件名替换。
 
 ```sh
-sudo apt install ./szut-link_1.0.0_amd64.deb
+sudo apt install ./szut-link_1.0.1_amd64.deb
 sudo szut-link
 ```
 
@@ -36,7 +36,7 @@ Windows x64 下载 [`szut-link-server.exe`](https://github.com/fsfgrafb/szut-lin
 Debian 使用服务端安装包，配置文件为 `/etc/szut-link/server.toml`。
 
 ```sh
-sudo apt install ./szut-link-server_1.0.0_amd64.deb
+sudo apt install ./szut-link-server_1.0.1_amd64.deb
 sudo systemctl daemon-reload
 sudo systemctl enable --now szut-link-server
 ```

@@ -13,20 +13,27 @@ component Btn inherits Rectangle {
     in property<length> label-size:16px;
     in property<color> ink: #526987;
     in property<color> fill: transparent;
+    in property<bool> text-only: false;
     callback hit;
     border-radius: 10px;
-    background: fill;
+    background: text-only ? transparent : fill;
     private property<color> caption:ink;
     animate caption, background { duration:140ms; easing:ease-out; }
     Rectangle {
-        width:100%;height:100%;border-radius:root.border-radius;
-        background:!root.enabled ? transparent : touch.pressed ? #5982ac30 : touch.has-hover ? #5982ac16 : transparent;
+        width:root.text-only ? min(root.width, label-text.preferred-width + 14px) : root.width;
+        height:root.text-only ? min(root.height, label-text.preferred-height + 6px) : root.height;
+        x:(parent.width - self.width) / 2;y:(parent.height - self.height) / 2;
+        border-radius:root.border-radius;
+        background:!root.enabled ? transparent : touch.pressed ? #5982ac30
+            : touch.has-hover ? (root.text-only ? root.fill : #5982ac16) : transparent;
         animate background {duration:100ms;easing:ease-out;}
     }
-    Text { text: root.label; color: root.caption; font-size:root.label-size; font-weight: 600; horizontal-alignment:center; vertical-alignment:center; overflow:elide; }
+    label-text := Text { text: root.label; color: root.caption; font-size:root.label-size; font-weight: 600; horizontal-alignment:center; vertical-alignment:center; overflow:elide; }
     touch := TouchArea { enabled:root.enabled; x:0;y:0;width:100%;height:100%; mouse-cursor:pointer; clicked => { if root.enabled { root.hit(); } } }
 }
-// One moving surface previews pointer intent. Selection only changes on click.
+component ToolbarBtn inherits Btn {
+    height:30px;label-size:14px;border-radius:6px;text-only:true;
+}
 component ChoiceStrip inherits Rectangle {
     in property<[string]> labels;
     in property<int> selected;
@@ -35,27 +42,19 @@ component ChoiceStrip inherits Rectangle {
     in property<length> gap:6px;
     out property<length> step:(self.width + gap) / max(1, labels.length);
     out property<length> cell-width:step - gap;
-    private property<int> hovered:-1;
-    out property<int> preview:enabled && hovered >= 0 ? hovered : selected;
     callback choose(int);
     Rectangle {
-        x:root.step * root.preview;width:root.cell-width;height:100%;
+        x:root.step * root.selected;width:root.cell-width;height:100%;
         border-radius:root.border-radius;background:root.highlight;
         animate x {duration:180ms;easing:cubic-bezier(0.2,0,0.2,1);}
     }
     @children
-    // Gaps keep the last preview but never accept a selection.
-    TouchArea {
-        width:100%;height:100%;enabled:root.enabled;
-        changed has-hover => {if !self.has-hover {root.hovered=-1;}}
-        for name[i] in root.labels: TouchArea {
-            x:i * root.step;y:0;width:root.cell-width;height:100%;
-            enabled:root.enabled;mouse-cursor:pointer;
-            accessible-role:button;accessible-label:name;
-            changed has-hover => {if self.has-hover {root.hovered=i;}}
-            clicked=>{root.choose(i);}
-            accessible-action-default=>{if root.enabled {root.choose(i);}}
-        }
+    for name[i] in root.labels: TouchArea {
+        x:i * root.step;y:0;width:root.cell-width;height:100%;
+        enabled:root.enabled;mouse-cursor:pointer;
+        accessible-role:button;accessible-label:name;
+        clicked=>{root.choose(i);}
+        accessible-action-default=>{if root.enabled {root.choose(i);}}
     }
 }
 // Preserve the native editor's input methods, selection and clear button.
@@ -431,7 +430,7 @@ export component Desktop inherits Window {
                     x:i * tabs.step;width:tabs.cell-width;height:100%;
                     text:name;font-size:18px;font-weight:600;
                     horizontal-alignment:center;vertical-alignment:center;
-                    color:tabs.preview==i ? root.accent : root.muted;
+                    color:tabs.selected==i ? root.accent : root.muted;
                 }
             }
         }
@@ -604,9 +603,8 @@ export component Desktop inherits Window {
                 text:"日志"; color:root.ink; font-size:18px; font-weight:700;
                 horizontal-stretch:1; horizontal-alignment:left; vertical-alignment:center;
             }
-            for title[i] in ["复制", "打开日志"]: Btn {
-                width:i == 0 ? 62px : 82px;height:30px;label-size:14px;
-                border-radius:9px;fill:root.soft;
+            for title[i] in ["复制", "打开日志"]: ToolbarBtn {
+                width:i == 0 ? 62px : 82px;fill:root.soft;
                 label:i == 0 && root.copied ? "已复制" : title;
                 ink:i == 0 && root.copied ? root.upload-color : root.accent;
                 hit=>{root.action(i == 0 ? "copy" : "open-log",0);}
@@ -747,7 +745,7 @@ export component Desktop inherits Window {
                 text:"设置";color:root.ink;font-size:18px;font-weight:700;
                 horizontal-stretch:1;horizontal-alignment:left;vertical-alignment:center;
             }
-            Btn {width:82px;height:30px;border-radius:9px;label:"退出登录";label-size:14px;
+            ToolbarBtn {width:82px;label:"退出登录";
                 fill:root.soft;ink:root.accent;hit=>{root.action("logout",0);}}
         }
         theme-card := Rectangle {
@@ -769,7 +767,7 @@ export component Desktop inherits Window {
                     for sym[i] in themes.labels: Image {
                         x:i * themes.step + (themes.cell-width - self.width) / 2;y:5px;width:20px;height:20px;
                         source:i==0 ? @image-url("icons/light.svg") : i==1 ? @image-url("icons/dark.svg") : @image-url("icons/system.svg");
-                        colorize:themes.preview==i ? root.accent : root.muted;
+                        colorize:themes.selected==i ? root.accent : root.muted;
                     }
                 }
             }
@@ -823,7 +821,7 @@ export component Desktop inherits Window {
                             x:i * channels.step;width:channels.cell-width;height:100%;
                             horizontal-alignment:center;vertical-alignment:center;
                             text:channel;font-family:"Segoe UI";font-size:14px;font-weight:600;
-                            color:channels.preview==i ? root.accent : root.muted;
+                            color:channels.selected==i ? root.accent : root.muted;
                         }
                     }
                 }
@@ -841,7 +839,7 @@ export component Desktop inherits Window {
             choose(i)=>{root.page=i;root.action("page",i);}
             for name[i] in pages.labels: Rectangle {
                 x:i * pages.step;width:pages.cell-width;height:100%;
-                property<color> tint:pages.preview==i ? root.accent : root.muted;
+                property<color> tint:pages.selected==i ? root.accent : root.muted;
                 Image {
                     x:(parent.width - 62px) / 2;y:11px;width:20px;height:20px;
                     source:i==0 ? @image-url("icons/home.svg") : i==1 ? @image-url("icons/logs.svg") : @image-url("icons/settings.svg");

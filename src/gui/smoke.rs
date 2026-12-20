@@ -94,6 +94,47 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         slint::platform::update_timers_and_animations();
         Ok(())
     };
+    // Compare just the strip, ignoring unrelated animations and blinking carets.
+    let check_strip = |name: &str, x, y: usize| -> Result<()> {
+        let idle = w.window().take_snapshot()?;
+        hover(x, y as f32);
+        settle()?;
+        let over = w.window().take_snapshot()?;
+        save(name, &over)?;
+        let row = |y| y * idle.height() as usize / 560 * idle.width() as usize;
+        let band = row(y - 10)..row(y + 10);
+        ensure!(
+            idle.as_slice()[band.clone()] == over.as_slice()[band],
+            "{name} 悬停改变了选项高亮"
+        );
+        Ok(())
+    };
+    let check_toolbar = |name: &str, x| -> Result<()> {
+        let idle = w.window().take_snapshot()?;
+        hover(x, 77.);
+        settle()?;
+        let over = w.window().take_snapshot()?;
+        save(name, &over)?;
+        let width = idle.width() as usize;
+        let row = 77 * idle.height() as usize / 560 * width;
+        let band = row..row + width;
+        let canvas = idle.as_slice()[row + width / 2];
+        // Padding should change from the page background to the hover fill.
+        ensure!(
+            idle.as_slice()[band.clone()]
+                .iter()
+                .zip(&over.as_slice()[band.clone()])
+                .any(|(a, b)| *a == canvas && a != b),
+            "{name} 缺少悬停底色或默认带框"
+        );
+        hover(210., 77.);
+        settle()?;
+        ensure!(
+            idle.as_slice()[band.clone()] == w.window().take_snapshot()?.as_slice()[band],
+            "{name} 移出后仍有底色"
+        );
+        Ok(())
+    };
     let _ = w.window().take_snapshot()?;
     click(80., 26.);
     let nav_y = w
@@ -104,47 +145,38 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         - 30.;
     click(210., 212.);
     let nav_start = w.window().take_snapshot()?;
-    hover(210., nav_y);
-    let _ = w.window().take_snapshot()?;
-    thread::sleep(Duration::from_millis(55));
-    slint::platform::update_timers_and_animations();
-    let nav_middle = w.window().take_snapshot()?;
-    settle()?;
-    let nav_end = w.window().take_snapshot()?;
-    let nav_top = nav_end.width() as usize * (nav_end.height() as usize * 500 / 560);
+    check_strip("nav-hover", 210., nav_y as usize)?;
+    let nav_top = nav_start.width() as usize * (nav_start.height() as usize * 500 / 560);
     ensure!(w.get_page() == 0, "悬停导致切页");
-    ensure!(
-        nav_start.as_slice()[nav_top..] != nav_end.as_slice()[nav_top..],
-        "悬停未移动高亮"
-    );
-    ensure!(
-        nav_start.as_slice()[nav_top..] != nav_middle.as_slice()[nav_top..]
-            && nav_middle.as_slice()[nav_top..] != nav_end.as_slice()[nav_top..],
-        "悬停动画缺少中间帧"
-    );
     for gap in [277., 143.] {
         click(gap, nav_y);
         settle()?;
         ensure!(
             w.get_page() == 0
                 && w.window().take_snapshot()?.as_slice()[nav_top..]
-                    == nav_end.as_slice()[nav_top..],
-            "导航间隙触发回弹或切页"
+                    == nav_start.as_slice()[nav_top..],
+            "导航间隙触发高亮或切页"
         );
     }
-    hover(210., 476.);
-    settle()?;
-    ensure!(
-        w.window().take_snapshot()?.as_slice()[nav_top..] == nav_start.as_slice()[nav_top..],
-        "移出导航时高亮未归位"
-    );
     click(210., nav_y);
     ensure!(w.get_page() == 1, "日志页点击失败");
+    let _ = w.window().take_snapshot()?;
+    thread::sleep(Duration::from_millis(55));
+    slint::platform::update_timers_and_animations();
+    let nav_middle = w.window().take_snapshot()?;
+    settle()?;
+    let nav_end = w.window().take_snapshot()?;
+    ensure!(
+        nav_start.as_slice()[nav_top..] != nav_end.as_slice()[nav_top..]
+            && nav_start.as_slice()[nav_top..] != nav_middle.as_slice()[nav_top..]
+            && nav_middle.as_slice()[nav_top..] != nav_end.as_slice()[nav_top..],
+        "点击后导航高亮未滑动"
+    );
     hover(210., 476.);
     settle()?;
     ensure!(
         w.window().take_snapshot()?.as_slice()[nav_top..] == nav_end.as_slice()[nav_top..],
-        "点击后高亮位置与悬停不一致"
+        "点击后移出导航导致高亮回弹"
     );
     if preview_dir.is_some() {
         let preview = RecentLogs::bind(&w);
@@ -329,6 +361,8 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         }
     }
     ensure!(left.as_bytes() != right.as_bytes(), "日志无法水平滚动");
+    check_toolbar("copy-hover", 282.)?;
+    check_toolbar("open-log-hover", 358.)?;
     click(282., 72.);
     w.set_copied(true);
     let _ = w.window().take_snapshot()?;
@@ -336,11 +370,9 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     click(345., nav_y);
     ensure!(w.get_page() == 2, "设置页点击失败");
     settle()?;
+    check_toolbar("logout-hover", 358.)?;
     let theme_before = w.get_theme();
-    hover(275., 137.);
-    settle()?;
-    let theme_preview = w.window().take_snapshot()?;
-    save("theme-hover", &theme_preview)?;
+    check_strip("theme-hover", 275., 137)?;
     ensure!(w.get_theme() == theme_before, "悬停改变了主题设置");
     click(275., 137.);
     for (i, y) in [211., 269., 327., 443.].into_iter().enumerate() {
@@ -354,7 +386,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     // A source can be chosen without enabling automatic updates.
     w.set_flags(model(vec![false, true, false, true]));
     let before = seen.borrow().len();
-    hover(350., 385.);
+    check_strip("channel-hover", 350., 385)?;
     click(317., 385.);
     ensure!(
         seen.borrow().len() == before,
@@ -758,6 +790,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     w.set_account("demo@example.invalid".into());
     w.set_answer("123456".into());
     login_preview("email")?;
+    check_strip("login-hover", 210., 115)?;
     // Change the shared editor's contents only after the outgoing form exits.
     let before = seen.borrow().len();
     click(210., 115.);
