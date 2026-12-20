@@ -4,7 +4,7 @@
 
 - `src/network` 处理帧协议和流控，`src/client` 管理 TUN 和路由，`src/server` 负责节点转发。
 - `src/config` 解析[配置](CONFIG.md)，GUI 和 CLI 共用节点、路由和超时校验。
-- `src/gui` 使用 Slint 软件渲染，通过同目录的 CLI 运行隧道。CLI 负责 WebVPN 会话管理，图形端负责交互，退出时通过关闭管道通知 CLI。
+- `src/gui` 使用 Slint 软件渲染。Windows 发布版以 `--worker` 参数启动自身的子进程，复用 `src/cli` 的登录、续期、测速和隧道逻辑。图形端通过管道收发状态和控制消息，退出时关闭管道通知转发进程。
 - `src/client/routes.rs` 根据客户端配置、传输入口和系统路由生成 IPv4 前缀。Linux 和 Windows 共用计算逻辑，各自负责系统路由的读取和写入。
 
 ## 数据路径
@@ -72,21 +72,23 @@ Linux 客户端需要 iproute2、`/dev/net/tun` 和网络管理权限，使用 `
 
 ## 构建
 
-在 Debian amd64 的项目根目录运行 `cargo build --release --locked` 和 `bash tools/build/package.sh`，生成两个独立的 deb 和一个完整的 tar 包。deb 安装到 `/usr/bin`，tar 包使用 `/usr/local/bin`，避免混装。
+在 Debian amd64 的项目根目录运行 `cargo build --release --locked` 和 `bash tools/build/package.sh`，生成客户端和服务端两个 deb。构建时另生成供 CI 验收的 tar 包和校验文件。
 
-在 Windows 的项目根目录用 PowerShell 构建客户端并打包。
+在 Windows x64 的项目根目录用 PowerShell 构建发布版。
 
 ```powershell
-cargo build --release --locked --no-default-features --features webvpn --bin szut-link
-cargo build --release --locked --no-default-features --features gui --bin szut-link-gui
 ./tools/build/windows.ps1
 ```
 
+脚本下载并校验 Wintun，在 `dist/windows/` 生成可独立运行的 `szut-link-gui.exe`、`szut-link.exe` 和 `szut-link-server.exe`。加 `-PrepareOnly` 可只准备 Wintun。
+
+两个客户端均以 `portable` 特性内置 Wintun。首次转发时将 DLL 写入 `%ProgramFiles%\SZUT Link\wintun.dll`，后续加载前与内置副本逐字节校验。服务端以 `server` 特性单独构建。
+
 `gui-smoke` 仅用于 Windows 验收，包含截图和模拟输入。`bench-netns` 供本地基准脚本使用，会改变队列、路由监控和健康检查行为。发布构建不要启用这两个功能或使用 `--all-features`。
 
-### 单独编译
+### 开发构建
 
-在仓库根目录按需运行。GUI 管理同目录的 CLI 进程，使用时需要同时放置客户端和 Wintun。
+在仓库根目录按需运行。以下命令均未启用 `portable`。此时 Windows GUI 调用同目录的 `szut-link.exe`，CLI 开启转发时需要同目录的 `wintun.dll`。
 
 ```sh
 cargo build --locked --no-default-features --features server --bin szut-link-server

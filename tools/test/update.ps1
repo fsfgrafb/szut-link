@@ -1,18 +1,38 @@
-# Isolated fixture. Never start the placeholder executables.
-$ErrorActionPreference='Stop'
-$root=Join-Path ([IO.Path]::GetTempPath()) ("szut-update-test-"+[guid]::NewGuid())
-$env:SZUT_HOME=$root
-$env:SZUT_VERSION='0.1.0'
-$env:SZUT_PID='0'
-$env:SZUT_ACTION='apply'
-$key=New-Object Security.Cryptography.RSACryptoServiceProvider(2048)
-$key.PersistKeyInCsp=$false
-$env:SZUT_KEY=$key.ToXmlString($false)
+# Isolated Windows PowerShell fixture. Never launch a placeholder executable.
+$ErrorActionPreference = 'Stop'
+$root = Join-Path ([IO.Path]::GetTempPath()) ('szut-update-test-' + [guid]::NewGuid())
+$dir = [IO.Directory]::CreateDirectory("$root\.szut-update").FullName
+$target = "$root\My renamed GUI.exe"
+$installer = "$PSScriptRoot\..\..\src\gui\update.ps1"
+$guiPid = 42
+$env:SZUT_VERSION = '0.1.0'
+$env:SZUT_ACTION = 'apply'
+$env:SZUT_AUTO = '1'
+# Neither a stale environment nor the published asset name controls the target.
+$env:SZUT_PID = '1'
+$env:SZUT_HOME = "$root\other"
+$env:SZUT_GUI = "$root\szut-link-gui.exe"
+$key = New-Object Security.Cryptography.RSACryptoServiceProvider(2048)
+$key.PersistKeyInCsp = $false
+$env:SZUT_KEY = $key.ToXmlString($false)
 $launches = New-Object 'System.Collections.Generic.List[string]'
 $simulateCrash = $false
+$changeSignature = $false
+function Get-Process($Id) {
+    if ($Id -ne 42) {throw 'Unexpected process ID'}
+    $running = [pscustomobject]@{Path=$target}
+    $running | Add-Member ScriptMethod WaitForExit {
+        if ($changeSignature) { [IO.File]::WriteAllBytes("$dir\release.sig", [byte[]]@(1)) }
+        return $true
+    }
+    return $running
+}
 function Start-Process {
     param($FilePath,$ArgumentList,[switch]$PassThru)
-    if ($ArgumentList -notcontains '--updated') { throw 'Missing restart guard' }
+    if ($FilePath -cne $target) {throw 'Unexpected restart path'}
+    if ($ArgumentList -notcontains '--updated' -or $ArgumentList -notcontains '--autostart') {
+        throw 'Missing restart flags'
+    }
     $launches.Add([IO.File]::ReadAllText($FilePath))
     if ($PassThru) {
         if (!$simulateCrash) {
@@ -21,46 +41,82 @@ function Start-Process {
         [pscustomobject]@{HasExited=$simulateCrash}
     }
 }
-$dir=New-Item -ItemType Directory -Path "$root\.szut-update" -Force
-New-Item -ItemType Directory -Path "$root\source" | Out-Null
-foreach($f in 'szut-link.exe','szut-link-gui.exe','wintun.dll'){
-    [IO.File]::WriteAllText("$root\$f",'old')
-    [IO.File]::WriteAllText("$root\source\$f",'new')
+function New-TestRelease([string]$tag='v0.2.0', [string]$content='MZnew') {
+    [IO.File]::WriteAllText("$dir\gui.download",$content)
+    $hash = (Get-FileHash -LiteralPath "$dir\gui.download" -Algorithm SHA256).Hash.ToLowerInvariant()
+    $record = [Text.Encoding]::ASCII.GetBytes("$tag $hash`n")
+    [IO.File]::WriteAllBytes("$dir\release.sig", $key.SignData($record,'SHA256'))
+    [IO.File]::WriteAllText("$dir\ready",$tag)
 }
-Compress-Archive -Path "$root\source\*" -DestinationPath "$dir\client.zip"
-$hash=(Get-FileHash "$dir\client.zip").Hash
-[IO.File]::WriteAllText("$dir\release.txt","v0.2.0 $hash")
-[IO.File]::WriteAllBytes("$dir\release.sig",$key.SignData([IO.File]::ReadAllBytes("$dir\release.txt"),'SHA256'))
-$env:SZUT_PID=2147483647
-[IO.File]::AppendAllText("$dir\release.txt","bad")
-& "$PSScriptRoot\..\..\src\gui\update.ps1"
-if ((Get-Content "$root\szut-link.exe") -ne 'old' -or !(Test-Path "$dir\warning") -or $launches.Count){throw 'tamper guard'}
-[IO.File]::WriteAllText("$dir\release.txt","v0.2.0 $hash")
-function Assert-OldFiles {
-    foreach($f in 'szut-link.exe','szut-link-gui.exe','wintun.dll'){
-        if ([IO.File]::ReadAllText("$root\$f") -ne 'old') { throw "Rollback failed for $f" }
+function Assert-Rejected {
+    & $installer
+    if ([IO.File]::ReadAllText($target) -ne 'old' -or $launches.Count -or
+        ![IO.File]::Exists("$dir\warning") -or [IO.File]::Exists("$dir\ready")) {
+        throw 'Unexpected handoff with an invalid update'
     }
+    [IO.File]::Delete("$dir\warning")
 }
-# A locked marker prevents handoff. The original process stays alive.
-[IO.File]::WriteAllText("$dir\ready","v0.2.0")
-$lock=[IO.File]::OpenRead("$dir\ready")
-try { & "$PSScriptRoot\..\..\src\gui\update.ps1" } finally { $lock.Dispose() }
-Assert-OldFiles
-if ($launches.Count -or !(Test-Path "$dir\ready")) { throw 'unexpected restart on failed preparation' }
-# Simulate a busy DLL after the first replacement and a locked warning file.
-$lock=[IO.File]::OpenRead("$root\wintun.dll")
-$warning=[IO.File]::OpenRead("$dir\warning")
-try { & "$PSScriptRoot\..\..\src\gui\update.ps1" } finally { $lock.Dispose(); $warning.Dispose() }
-Assert-OldFiles
-if (($launches -join ',') -ne 'old') {throw 'old version not restarted'}
-$simulateCrash=$true
-[IO.File]::WriteAllText("$dir\ready","v0.2.0")
-& "$PSScriptRoot\..\..\src\gui\update.ps1"
-Assert-OldFiles
-if (($launches -join ',') -ne 'old,new,old' -or $env:SZUT_CONFIRM) {throw 'startup crash not rolled back'}
-$simulateCrash=$false
-[IO.File]::WriteAllText("$dir\ready","v0.2.0")
-& "$PSScriptRoot\..\..\src\gui\update.ps1"
-if ((Get-Content "$root\szut-link.exe") -ne 'new' -or ($launches -join ',') -ne 'old,new,old,new'){throw 'valid update failed'}
-$key.Dispose()
-'Update verification, rollback and restart OK'
+try {
+    [IO.File]::WriteAllText($target,'old')
+    [IO.File]::WriteAllText("$dir\client.zip",'legacy')
+    [IO.File]::WriteAllText("$dir\release.txt",'legacy')
+    New-TestRelease
+    [IO.File]::AppendAllText("$dir\gui.download",'tampered')
+    Assert-Rejected
+    if ([IO.File]::Exists("$dir\client.zip") -or [IO.File]::Exists("$dir\release.txt")) {
+        throw 'Legacy files not cleaned up'
+    }
+    New-TestRelease
+    [IO.File]::WriteAllText("$dir\ready",'v0.3.0')
+    Assert-Rejected
+    New-TestRelease 'v0.1.0'
+    Assert-Rejected
+    New-TestRelease 'v0.0.9'
+    Assert-Rejected
+    New-TestRelease 'v0.2.0' 'PKold-zip'
+    Assert-Rejected
+
+    # Claiming a locked marker fails before the existing GUI exits.
+    New-TestRelease
+    $lock = [IO.File]::OpenRead("$dir\ready")
+    try { & $installer } finally { $lock.Dispose() }
+    if ($launches.Count -or ![IO.File]::Exists("$dir\ready")) {throw 'Failed preparation restarted GUI'}
+
+    # A locked executable must restart the original, even if warning writes fail.
+    $lock = [IO.File]::OpenRead($target)
+    $warning = [IO.File]::OpenRead("$dir\warning")
+    try { & $installer } finally { $lock.Dispose(); $warning.Dispose() }
+    if (($launches -join ',') -ne 'old') {throw 'Old version not restarted'}
+
+    # If verification after replacing the EXE fails, never launch the new one.
+    New-TestRelease
+    $changeSignature = $true
+    & $installer
+    $changeSignature = $false
+    if (($launches -join ',') -ne 'old,old') {throw 'Missing final signature check'}
+
+    New-TestRelease
+    $simulateCrash = $true
+    & $installer
+    $simulateCrash = $false
+    if (($launches -join ',') -ne 'old,old,MZnew,old' -or $env:SZUT_CONFIRM) {
+        throw 'Startup crash not rolled back'
+    }
+    # Successful installation needs only the renamed EXE.
+    New-TestRelease
+    & $installer
+    if (($launches -join ',') -ne 'old,old,MZnew,old,MZnew' -or
+        [IO.File]::ReadAllText($target) -cne 'MZnew' -or [IO.Directory]::GetFiles($dir).Count -or
+        [IO.Directory]::GetFiles($root).Count -ne 1) {
+        throw 'Standalone update failed'
+    }
+    'Standalone GUI update verification, rollback and restart OK'
+} finally {
+    $key.Dispose()
+    foreach ($name in 'gui.download','gui.old','gui.failed','release.sig','ready','warning','release.txt','client.zip') {
+        [IO.File]::Delete("$dir\$name")
+    }
+    [IO.File]::Delete($target)
+    [IO.Directory]::Delete($dir)
+    [IO.Directory]::Delete($root)
+}

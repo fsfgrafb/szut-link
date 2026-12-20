@@ -1,4 +1,4 @@
-//! Windows IPv4 adapter. The DLL must reside beside the executable.
+//! Windows IPv4 adapter.
 use super::*;
 use std::{io, sync::Arc};
 use windows_sys::Win32::{
@@ -6,6 +6,9 @@ use windows_sys::Win32::{
     NetworkManagement::{IpHelper::*, Ndis::IF_MAX_STRING_SIZE},
     Networking::WinSock::*,
 };
+
+#[cfg(feature = "portable")]
+mod embedded;
 
 pub(super) struct Tun {
     session: Arc<wintun::Session>,
@@ -131,10 +134,15 @@ pub(super) async fn create_tun(
     config: &Config,
     peer: IpAddr,
 ) -> Result<(Tun, mpsc::Receiver<Vec<u8>>)> {
-    let dll = std::env::current_exe()?.with_file_name("wintun.dll");
-    // SAFETY: use only the administrator-installed Wintun DLL, never search the PATH.
-    let library = unsafe { wintun::load_from_path(dll) }
-        .context("install official amd64 wintun.dll beside szut-link.exe")?;
+    #[cfg(feature = "portable")]
+    let library = embedded::load().context("load embedded wintun.dll")?;
+    #[cfg(not(feature = "portable"))]
+    let library = {
+        let dll = std::env::current_exe()?.with_file_name("wintun.dll");
+        // SAFETY: use only the administrator-installed Wintun DLL, never search the PATH.
+        unsafe { wintun::load_from_path(dll) }
+            .context("install official amd64 wintun.dll beside szut-link.exe")?
+    };
     let adapter = wintun::Adapter::create(&library, "szut0", "szut-link", None)
         .context("create Wintun adapter (administrator required)")?;
     let index = adapter.get_adapter_index()?;

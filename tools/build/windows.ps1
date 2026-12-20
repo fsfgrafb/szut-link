@@ -1,3 +1,4 @@
+param([switch]$PrepareOnly)
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $PWD 'dist'
 $stage = Join-Path $root 'windows'
@@ -10,12 +11,13 @@ if ((Get-FileHash $zip).Hash -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9
     throw 'Wintun checksum mismatch'
 }
 Expand-Archive -LiteralPath $zip -DestinationPath "$root/driver" -Force
-Copy-Item "$root/driver/wintun/bin/amd64/wintun.dll" $stage
-Copy-Item "$root/driver/wintun/LICENSE.txt" "$stage/Wintun-LICENSE.txt"
-Copy-Item target/release/szut-link.exe $stage
-Copy-Item target/release/szut-link-gui.exe $stage
-Copy-Item README.md $stage
-Copy-Item src/gui/TDesign-LICENSE.txt $stage
+if ($PrepareOnly) { return }
 
-$files = 'szut-link.exe','szut-link-gui.exe','wintun.dll','Wintun-LICENSE.txt','TDesign-LICENSE.txt','README.md'
-Compress-Archive -LiteralPath ($files | ForEach-Object { Join-Path $stage $_ }) -DestinationPath "$root/szut-link-windows-amd64.zip" -Force
+# The GUI can start its own workers. The server needs neither Slint nor Wintun.
+cargo build --locked --release --no-default-features --features server --bin szut-link-server
+if ($LASTEXITCODE) { throw 'Server build failed' }
+cargo build --locked --release --no-default-features --features portable,gui --bin szut-link --bin szut-link-gui
+if ($LASTEXITCODE) { throw 'Client build failed' }
+foreach ($name in 'szut-link.exe','szut-link-gui.exe','szut-link-server.exe') {
+    Copy-Item -LiteralPath "target/release/$name" -Destination $stage -Force
+}

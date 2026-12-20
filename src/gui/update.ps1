@@ -1,29 +1,34 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$base = $env:SZUT_HOME
-$stage = Join-Path $base '.szut-update'
-$zip = Join-Path $stage 'client.zip'
-$meta = Join-Path $stage 'release.txt'
+$app = Get-Process -Id $guiPid
+$gui = $app.Path
+if (!$gui -or [IO.Path]::GetExtension($gui) -ne '.exe') {exit 1}
+$stage = Join-Path ([IO.Path]::GetDirectoryName($gui)) '.szut-update'
+$package = Join-Path $stage 'gui.download'
+$marker = Join-Path $stage 'ready'
 $sig = Join-Path $stage 'release.sig'
-$names = @('szut-link.exe', 'wintun.dll', 'szut-link-gui.exe')
-function Confirm-Package([string]$expectedTag) {
-    $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
-    $rsa.PersistKeyInCsp = $false
-    $rsa.FromXmlString($env:SZUT_KEY)
-    if (!$rsa.VerifyData([IO.File]::ReadAllBytes($meta), 'SHA256', [IO.File]::ReadAllBytes($sig))) { throw 'Invalid signature' }
-    $manifest = [IO.File]::ReadAllText($meta).Trim()
-    if ($manifest -notmatch '^v(\d+\.\d+\.\d+) ([0-9a-f]{64})$') {throw 'Invalid release'}
+if ([IO.Directory]::Exists($stage)) {
+    if ([IO.File]::GetAttributes($stage) -band [IO.FileAttributes]::ReparsePoint) {exit 12}
+    foreach ($legacy in 'client.zip','release.txt') {
+        try { [IO.File]::Delete((Join-Path $stage $legacy)) } catch {}
+    }
+}
+function Confirm-Package([string]$tag, [IO.Stream]$stream) {
+    if ($tag -cnotmatch '^v([0-9]+\.[0-9]+\.[0-9]+)\z') {throw 'Invalid release'}
     if ([version]$Matches[1] -le [version]$env:SZUT_VERSION) {throw 'Old release'}
-    if ($expectedTag -and $expectedTag -cne ('v' + $Matches[1])) {throw 'Unexpected version'}
-    $digest = $Matches[2]
-    $stream = [IO.File]::OpenRead($zip)
+    # Older releases signed a ZIP digest using the same record format.
+    if ($stream.ReadByte() -ne 0x4D -or $stream.ReadByte() -ne 0x5A) {throw 'Not an executable'}
+    $stream.Position = 0
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+    $record = [Text.Encoding]::UTF8.GetBytes("$tag $digest`n")
+    $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
     try {
-        $sha = [Security.Cryptography.SHA256]::Create()
-        try { $actual = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
-        finally { $sha.Dispose() }
-    } finally { $stream.Dispose() }
-    if ($actual -ne $digest) {throw 'Invalid digest'}
-    $script:packageVersion = $manifest.Split(' ')[0].Substring(1)
+        $rsa.PersistKeyInCsp = $false
+        $rsa.FromXmlString($env:SZUT_KEY)
+        if (!$rsa.VerifyData($record, 'SHA256', [IO.File]::ReadAllBytes($sig))) {throw 'Invalid signature'}
+    } finally { $rsa.Dispose() }
 }
 if ($env:SZUT_ACTION -eq 'fetch') {
     # GitHub's public latest-release link works independently of shared REST quotas.
@@ -49,15 +54,16 @@ if ($env:SZUT_ACTION -eq 'fetch') {
 
         $failure = 12
         [IO.Directory]::CreateDirectory($stage) | Out-Null
+        foreach ($file in $marker,$sig,$package) { [IO.File]::Delete($file) }
         $failure = 13
         $download = 'https://github.com/fsfgrafb/szut-link/releases/download/' + $tag
-        Invoke-WebRequest ($download + '/release.txt') -UseBasicParsing -OutFile $meta -TimeoutSec 15
         Invoke-WebRequest ($download + '/release.sig') -UseBasicParsing -OutFile $sig -TimeoutSec 15
-        Invoke-WebRequest ($download + '/szut-link-windows-amd64.zip') -UseBasicParsing -OutFile $zip -TimeoutSec 120
+        Invoke-WebRequest ($download + '/szut-link-gui.exe') -UseBasicParsing -OutFile $package -TimeoutSec 120
         $failure = 14
-        Confirm-Package $tag
+        $stream = [IO.File]::OpenRead($package)
+        try { Confirm-Package $tag $stream } finally { $stream.Dispose() }
         $failure = 12
-        [IO.File]::WriteAllText((Join-Path $stage 'ready'), $tag)
+        [IO.File]::WriteAllText($marker, $tag)
         exit 0
     } catch {
         # Return only stable error codes, never a URL, signed query or response body.
@@ -72,43 +78,45 @@ if ($env:SZUT_ACTION -eq 'fetch') {
     }
 }
 if ($env:SZUT_ACTION -ne 'apply') {exit 1}
-$marker = Join-Path $stage 'ready'
-$done = @()
+$backup = Join-Path $stage 'gui.old'
+$replaced = $false
 $restart = $false
 $argsList = @('--updated')
 if ($env:SZUT_AUTO -eq '1') {$argsList += '--autostart'}
-$gui = Join-Path $base 'szut-link-gui.exe'
 try {
+    $tag = [IO.File]::ReadAllText($marker)
     [IO.File]::Delete($marker)
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+    if ([IO.File]::GetAttributes($package) -band [IO.FileAttributes]::ReparsePoint) {throw 'Invalid file'}
+    $stream = [IO.File]::OpenRead($package)
     try {
-        Confirm-Package
-        foreach ($name in $names) {
-            if (![IO.File]::Exists((Join-Path $base $name))) {throw 'Incomplete installation'}
-            $entry = $archive.GetEntry($name)
-            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,(Join-Path $stage $name),$true)
-        }
-    } finally { $archive.Dispose() }
-    $app = Get-Process -Id $env:SZUT_PID -ErrorAction SilentlyContinue
-    [Console]::Out.WriteLine('PREPARED')
-    [Console]::Out.Flush()
-    if ($app -and !$app.WaitForExit(8000)) {throw 'Busy'}
+        Confirm-Package $tag $stream
+        [Console]::Out.WriteLine('PREPARED')
+        [Console]::Out.Flush()
+        if (!$app.WaitForExit(8000)) {throw 'Busy'}
+    } finally { $stream.Dispose() }
     $restart = $true
-    foreach ($name in $names) {
-        $dest = Join-Path $base $name
-        [IO.File]::Replace((Join-Path $stage $name),$dest,(Join-Path $stage "$name.old"))
-        $done += $name
-    }
+    [IO.File]::Replace($package, $gui, $backup)
+    $replaced = $true
     $env:SZUT_CONFIRM = [guid]::NewGuid().ToString('N')
     $receipt = Join-Path $stage ("started-" + $env:SZUT_CONFIRM)
     try {
-        $next = Start-Process -FilePath $gui -ArgumentList $argsList -PassThru
+        # Replace requires closing the download handle. Verify the installed
+        # bytes and deny writes until the new process owns the image.
+        $stream = [IO.File]::OpenRead($gui)
+        try {
+            Confirm-Package $tag $stream
+            $next = Start-Process -FilePath $gui -ArgumentList $argsList -PassThru
+        } finally { $stream.Dispose() }
         $deadline = [Diagnostics.Stopwatch]::StartNew()
         while (!$next.HasExited -and $deadline.Elapsed.TotalSeconds -lt 25) {
             if ([IO.File]::Exists($receipt)) {
                 try {
-                    if ([IO.File]::ReadAllText($receipt) -ceq $script:packageVersion) { return }
+                    if ([IO.File]::ReadAllText($receipt) -ceq $tag.Substring(1)) {
+                        foreach ($file in $backup,$sig,(Join-Path $stage 'gui.failed'),(Join-Path $stage 'warning')) {
+                            try { [IO.File]::Delete($file) } catch {}
+                        }
+                        return
+                    }
                 } catch [IO.IOException] { }
             }
             Start-Sleep -Milliseconds 100
@@ -124,16 +132,11 @@ try {
         try { [IO.File]::Delete($receipt) } catch {}
     }
 } catch {
-    # One failed restore must not prevent the remaining files from being restored.
-    [Array]::Reverse($done)
-    foreach ($name in $done) {
-        try {
-            [IO.File]::Replace((Join-Path $stage "$name.old"),(Join-Path $base $name),(Join-Path $stage "$name.failed"))
-        } catch {
-            # Retain the .old backup for manual recovery.
-        }
-    }
     try { [IO.File]::WriteAllText((Join-Path $stage 'warning'),'failed') } catch {}
+    if ($replaced) {
+        # If restoring fails, keep the backup and never launch the failed image.
+        [IO.File]::Replace($backup, $gui, (Join-Path $stage 'gui.failed'))
+    }
     if ($restart) {
         Start-Process -FilePath $gui -ArgumentList $argsList
     }

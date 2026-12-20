@@ -1,4 +1,30 @@
 fn main() {
+    if cfg!(feature = "portable")
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+    {
+        assert_eq!(
+            std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
+            Ok("x86_64"),
+            "portable requires Windows x64"
+        );
+        let dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+            .join("dist/driver/wintun");
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-arg-bin=szut-link=/MANIFEST:EMBED");
+        }
+        for (key, name) in [
+            ("SZUT_WINTUN_DLL", "bin/amd64/wintun.dll"),
+            ("SZUT_WINTUN_LICENSE", "LICENSE.txt"),
+        ] {
+            let path = dir.join(name);
+            assert!(
+                path.is_file(),
+                "prepare Wintun with tools/build/windows.ps1 -PrepareOnly"
+            );
+            println!("cargo:rerun-if-changed={}", path.display());
+            println!("cargo:rustc-env={key}={}", path.display());
+        }
+    }
     #[cfg(feature = "gui")]
     icons();
     if std::env::var_os("CARGO_FEATURE_GUI").is_some()

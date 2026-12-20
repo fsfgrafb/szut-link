@@ -863,7 +863,7 @@ impl App {
             let reason = if s.contains("create Wintun adapter") {
                 "无法创建 Wintun 网卡，请检查管理员权限及驱动"
             } else if s.contains("wintun.dll") {
-                "无法加载 wintun.dll，请检查程序目录"
+                "无法加载 Wintun，请检查管理员权限及驱动文件"
             } else if s.contains("WebVPN handshake") {
                 "WebVPN 握手失败，请检查登录状态"
             } else if s.contains("node unresponsive") {

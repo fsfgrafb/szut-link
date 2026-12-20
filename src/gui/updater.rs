@@ -23,23 +23,24 @@ pub(super) fn confirm_startup() {
         let _ = fs::write(receipt, env!("CARGO_PKG_VERSION"));
     });
 }
-fn command(action: &str, home: &std::path::Path) -> Command {
+fn command(action: &str) -> Command {
     let mut c = Command::new(
         PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
             .join("System32/WindowsPowerShell/v1.0/powershell.exe"),
     );
+    // Only inject our numeric PID. PowerShell resolves the running image itself,
+    // even if renamed, without accepting a path or PID from the environment.
+    let script = format!(
+        "$guiPid = {}\n{}",
+        std::process::id(),
+        include_str!("update.ps1")
+    );
     c.creation_flags(0x08000000)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            include_str!("update.ps1"),
-        ])
-        .env("SZUT_HOME", home)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .env("SZUT_KEY", include_str!("update-public.xml"))
         .env("SZUT_VERSION", env!("CARGO_PKG_VERSION"))
         .env("SZUT_ACTION", action)
-        .env("SZUT_PID", std::process::id().to_string())
+        .env_remove("SZUT_CONFIRM")
         .env(
             "SZUT_AUTO",
             if env::args().any(|s| s == "--autostart") {
@@ -82,7 +83,7 @@ fn check_message(code: Option<i32>, ready: bool) -> String {
 }
 
 // Do not give up the single instance merely because PowerShell spawned.
-// Wait for verified extraction and a successful claim of the ready marker.
+// Wait for signature verification and a successful claim of the ready marker.
 fn handoff(mut installer: Command) -> bool {
     let Ok(mut child) = installer.stdout(Stdio::piped()).spawn() else {
         return false;
@@ -108,11 +109,14 @@ pub fn start(app: &App) -> bool {
     if awaiting_confirmation() || !app.flags[2] || app.cfg.settings.update.source != "github" {
         return false;
     }
-    let home = app.cfg.path.parent().unwrap().to_owned();
-    let stage = home.join(".szut-update");
     let tx = app.update_tx.clone();
+    let Ok(gui) = env::current_exe() else {
+        let _ = tx.send("无法确定当前程序路径，已跳过自动更新".into());
+        return false;
+    };
+    let stage = gui.with_file_name(".szut-update");
     if stage.join("ready").is_file() && !env::args().any(|a| a == "--updated") {
-        if handoff(command("apply", &home)) {
+        if handoff(command("apply")) {
             return true;
         }
         let _ = tx.send("更新准备失败，保留当前版本".into());
@@ -134,7 +138,7 @@ pub fn start(app: &App) -> bool {
         {
             return;
         }
-        let code = command("fetch", &home).status().ok().and_then(|s| s.code());
+        let code = command("fetch").status().ok().and_then(|s| s.code());
         if code == Some(0) {
             let _ = fs::remove_file(retry);
         } else {

@@ -12,20 +12,20 @@
 
 ## 客户端回归
 
-在 Windows 仓库根目录运行以下 PowerShell 命令。先打包正式版，再将验收程序放到同一目录，确保发布压缩包只包含正式版。
+在 Windows x64 仓库根目录运行以下 PowerShell 命令。先将三个发布版程序放入 `dist/windows/`，再单独构建启用 `gui-smoke` 的验收程序。
 
 ```powershell
-cargo build --release --locked
-cargo build --release --locked --no-default-features --features gui --bin szut-link-gui
 ./tools/build/windows.ps1
-cargo build --locked --no-default-features --features gui-smoke --bin szut-link-gui
-Copy-Item target/debug/szut-link-gui.exe dist/windows/szut-link-smoke.exe
+python tools/test/portable.py dist/windows
+cargo build --release --locked --no-default-features --features portable,gui-smoke --bin szut-link-gui
+Copy-Item target/release/szut-link-gui.exe dist/windows/szut-link-smoke.exe
 ```
 
+- `portable.py` 检查主备节点默认配置、已有配置保留、登录状态异常和测速超时。手动测试时，将三个正式版 EXE 分别放入空目录运行，确认 GUI 可独立登录和测速，两个客户端均可使用内置 Wintun 转发。
 - 普通用户运行 `python tools/test/windows_smoke.py --probe-only`，检查回环握手、测速进程复用、并发、取消和超时恢复。无其他隧道的管理员测试机安装 `websockets==15.0.1` 后可去掉参数，验证 Wintun 的 TCP/UDP 流量和临时路由回收。
 - 运行 `cargo test --locked --features gui --lib webvpn::`，用离线样本和本机模拟服务检查登录与续期。
 - 运行 `dist/windows/szut-link-smoke.exe --smoke`，在 100%、125%、150% 缩放下检查登录、节点选择、日志和设置。验证多节点、上次节点已删除和空列表三种配置。使用实际网卡时，从管理员终端运行 `--smoke --tun`。
-- 运行 `python tools/test/portable.py target/release` 检查首次配置、登录状态异常和测速超时。运行 `powershell.exe -NoProfile -File tools/test/update.ps1` 检查安装和失败回退。
+- 运行 `powershell.exe -NoProfile -File tools/test/update.ps1`，用本地模拟更新检查签名校验、拒绝降级、重命名后的安装和启动失败回退。
 - 真机检查取消授权后能否登录、再次授权后能否单实例开启转发。覆盖手动启动、开机自启、更新重启和托盘恢复。
 - 在授权的测试网络中，验证 `probe`、跨续期连接、网络切换后的路由更新和路由全部冲突时的提示。
 

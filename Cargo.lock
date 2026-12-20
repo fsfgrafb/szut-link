@@ -4678,6 +4678,7 @@ dependencies = [
  "image",
  "ipnet",
  "libc",
+ "libloading",
  "netstack-smoltcp",
  "num-bigint",
  "quircs",

@@ -1,10 +1,15 @@
 use super::*;
-fn sibling(name: &str) -> Result<PathBuf> {
-    Ok(env::current_exe()?.with_file_name(format!("{name}{}", env::consts::EXE_SUFFIX)))
-}
 pub(super) fn cli() -> Result<Command> {
     use std::os::windows::process::CommandExt;
-    let mut cmd = Command::new(sibling("szut-link")?);
+    let exe = env::current_exe()?;
+    #[cfg(feature = "portable")]
+    let mut cmd = {
+        let mut child = Command::new(exe);
+        child.arg("--worker");
+        child
+    };
+    #[cfg(not(feature = "portable"))]
+    let mut cmd = Command::new(exe.with_file_name("szut-link.exe"));
     cmd.creation_flags(0x08000000);
     Ok(cmd)
 }

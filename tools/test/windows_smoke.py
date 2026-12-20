@@ -1,6 +1,7 @@
 """On an isolated Windows runner, test a loopback node and a documentation-only /32."""
 
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from contextlib import chdir
 from pathlib import Path
 
 
-def probe_worker(binary):
+def probe_worker(*binary):
     # One slow handshake must not block measurements of the working node.
     with socket.socket() as slow:
         slow.bind(("127.0.0.1", 0))
@@ -21,7 +22,7 @@ def probe_worker(binary):
             'probe_timeout_secs=2\n[[nodes]]\nname="fast"\naddress="127.0.0.1"\n'
             f'[[nodes]]\nname="slow"\naddress="127.0.0.1:{port}"\n'
         )
-        with subprocess.Popen([binary, "-c", "probes.toml", "probe-worker"],
+        with subprocess.Popen([*binary, "-c", "probes.toml", "probe-worker"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
             deadline = threading.Timer(12, proc.kill)
             deadline.start()
@@ -86,9 +87,15 @@ def exercise():
 
 base = Path("dist/windows").resolve()
 exe = base / "szut-link.exe"
-server = Path("target/release/szut-link-server.exe").resolve()
+server = base / "szut-link-server.exe"
 with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
     os.environ.update(XDG_CONFIG_HOME=tmp, XDG_STATE_HOME=tmp)
+    # A renamed GUI must still be able to run its own workers, without a sibling CLI.
+    gui = shutil.copy2(base / "szut-link-gui.exe", Path(tmp) / "standalone gui.exe")
+    result = subprocess.run([gui, "--worker", "check"], capture_output=True,
+                            stdin=subprocess.DEVNULL, timeout=15, check=True)
+    assert b"10.18.47.77" in result.stdout and b"10.18.47.67" in result.stdout
+    assert Path("client.toml").read_text(encoding="utf-8").count("via = 'webvpn'") == 2
     Path("server.toml").write_text('listen="127.0.0.1:8898"')
     Path("config.toml").write_text(
         'routes=["192.0.2.111/32"]\n[[nodes]]\nname="test"\naddress="127.0.0.1"'
@@ -99,6 +106,8 @@ with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
         time.sleep(0.5)
         subprocess.run([*args, "probe"], check=True, timeout=15)
         probe_worker(exe)
+        probe_worker(gui, "--worker")
+        assert not Path("wintun.dll").exists()
         if "--probe-only" not in sys.argv:
             from websockets.sync.server import serve
 
@@ -109,9 +118,8 @@ with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
             config.write_text(
                 config.read_text().replace("127.0.0.1", f"127.0.0.1:{port}")
             )
-            child = subprocess.Popen(
-                [base / "szut-link-smoke.exe", "--smoke", "--tun", "--wait-for-traffic"]
-            )
+            smoke = shutil.copy2(base / "szut-link-smoke.exe", Path(tmp) / "smoke.exe")
+            child = subprocess.Popen([smoke, "--smoke", "--tun", "--wait-for-traffic"])
             try:
                 for _ in range(80):
                     if child.poll() is not None:
