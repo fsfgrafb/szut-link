@@ -13,7 +13,6 @@ if (!/^\d+\.\d+\.\d+$/.test(version) || pkg.match(/^version\s*=\s*"([^"]+)"/m)?.
 const tag = "v" + version;
 const base = "https://github.com/" + repo + "/releases";
 const source = base + "/download/" + tag + "/";
-const mirror = source.replace("github.com", "gitee.com");
 const names = ["szut-link-gui.exe", "szut-link.exe", "szut-link-server.exe", "release.sig",
     "szut-link_" + version + "_amd64.deb", "szut-link-server_" + version + "_amd64.deb"];
 
@@ -52,8 +51,7 @@ async function releaseInfo() {
         const html = (await get(base + "/expanded_assets/" + tag)).toString();
         const assets = html.split(' href="/' + repo + '/releases/download/' + tag + '/').slice(1)
             .map(entry => ({ name: entry.split('"')[0], digest: entry.match(/>(sha256:[0-9a-f]{64})</)?.[1] }));
-        const body = names.filter(n => n !== "release.sig").map(n => "[" + n + "](" + mirror + n + ")").join("\n\n");
-        return { tag_name: tag, assets, body };
+        return { tag_name: tag, assets };
     }
 }
 
@@ -146,4 +144,3 @@ for (const { name, data, digest } of files) {
 mkdirSync("dist", { recursive: true });
 mkdirSync("dist/gitee");
 for (const { name, data } of files) writeFileSync("dist/gitee/" + name, data);
-writeFileSync("dist/gitee/notes.md", release.body.replaceAll(source, mirror));

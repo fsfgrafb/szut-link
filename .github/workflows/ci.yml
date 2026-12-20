@@ -139,6 +139,10 @@ jobs:
             echo "::error::Update LINK_VERSION in .workflow/gitee-release.yml to match Cargo.toml"
             exit 1
           }
+          grep -Eq '^[[:space:]]*description:[[:space:]]*\|' .workflow/gitee-release.yml || {
+            echo "::error::Use inline Markdown for the Gitee release description"
+            exit 1
+          }
           tag="v$version"
           if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
             echo "A newer commit is being tested. Skip this release."

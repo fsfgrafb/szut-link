@@ -29,7 +29,6 @@ stages:
         artifacts:
           - name: VERIFIED_RELEASE
             path:
-              - notes.md
               - szut-link-gui.exe
               - szut-link.exe
               - szut-link-server.exe
@@ -50,7 +49,15 @@ stages:
         displayName: 发布已校验的附件
         releaseName: SZUT Link v${LINK_VERSION}
         tagName: v${LINK_VERSION}
-        description: notes.md
+        # Gitee publishes this field literally, including file names.
+        description: |
+          ### [Windows 图形客户端](https://gitee.com/fsfgrafb/szut-link/releases/download/v${LINK_VERSION}/szut-link-gui.exe) | [Windows 命令行客户端](https://gitee.com/fsfgrafb/szut-link/releases/download/v${LINK_VERSION}/szut-link.exe)
+
+          Windows x64 客户端任选一个即可独立运行。
+
+          [Windows 服务端（x64）](https://gitee.com/fsfgrafb/szut-link/releases/download/v${LINK_VERSION}/szut-link-server.exe) | [Debian 服务端（amd64）](https://gitee.com/fsfgrafb/szut-link/releases/download/v${LINK_VERSION}/szut-link-server_${LINK_VERSION}_amd64.deb) | [Debian 客户端（amd64）](https://gitee.com/fsfgrafb/szut-link/releases/download/v${LINK_VERSION}/szut-link_${LINK_VERSION}_amd64.deb)
+
+          [配置说明](https://gitee.com/fsfgrafb/szut-link/blob/v${LINK_VERSION}/docs/CONFIG.md) | [SHA-256 校验值（GitHub）](https://github.com/fsfgrafb/szut-link/releases/tag/v${LINK_VERSION})
         upstreamArtifact:
           - VERIFIED_RELEASE
         assertFiles:
