@@ -308,9 +308,8 @@ impl Tray {
         if tip == self.last {
             return true;
         }
-        const INACTIVE: u32 = 0xff8894a6;
-        let color: u32 = if w.get_login() {
-            INACTIVE
+        let color: u32 = if w.get_login() || w.get_status() == "验证登录态" {
+            0xff8894a6
         } else if w.get_connected() {
             0xff10b989
         } else if w.get_status() == "连接失败" || w.get_status() == "等待网络" {
@@ -318,7 +317,7 @@ impl Tray {
         } else if w.get_enabled_now() {
             0xffffad36
         } else {
-            INACTIVE
+            0xff509bf5
         };
         let alpha = include_bytes!(concat!(env!("OUT_DIR"), "/tray.alpha"));
         let pixels = alpha.map(|a| {

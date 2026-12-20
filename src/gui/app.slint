@@ -460,10 +460,11 @@ export component Desktop inherits Window {
                 horizontal-alignment:center;vertical-alignment:center;
             }
             if root.scan-state == ScanState.scanned : Rectangle {
-                y:8px * (1 - scan-card.confirmed);width:100%;height:100%;
+                width:100%;height:scan-label.y + scan-label.height;
+                y:(parent.height - self.height) / 2 + 8px * (1 - scan-card.confirmed);
                 opacity:0.5 + 0.5 * scan-card.confirmed;
-                Rectangle {
-                    x:(parent.width - self.width) / 2;y:48px;width:56px;height:56px;
+                scan-check := Rectangle {
+                    x:(parent.width - self.width) / 2;y:0;width:56px;height:56px;
                     border-radius:28px;background:root.dark ? #24413a : #e1f5ec;
                     Path {
                         width:18px + 8px * scan-card.confirmed;height:self.width * 0.7;
@@ -473,12 +474,8 @@ export component Desktop inherits Window {
                         stroke-line-cap:round;stroke-line-join:round;commands:"M0 9 L9 18 L26 0";
                     }
                 }
-                Text {
-                    y:118px;height:32px;text:"已扫码";font-size:21px;font-weight:600;color:root.ink;
-                    horizontal-alignment:center;vertical-alignment:center;
-                }
-                Text {
-                    y:156px;height:28px;text:"请在手机上确认登录";font-size:17px;color:root.muted;
+                scan-label := Text {
+                    y:scan-check.height + 14px;height:32px;text:"已扫描";font-size:21px;font-weight:600;color:root.ink;
                     horizontal-alignment:center;vertical-alignment:center;
                 }
             }
@@ -598,13 +595,13 @@ export component Desktop inherits Window {
         x:root.inset + 8px * root.slide;y:62px;width:root.body-width;height:nav.y - self.y - 16px;
         opacity:1 - 0.25 * abs(root.slide);
         log-toolbar := HorizontalLayout {
-            x:0;y:0;width:100%;height:30px;spacing:8px;
+            x:0;y:0;width:100%;height:30px;spacing:0px;
             Text {
                 text:"日志"; color:root.ink; font-size:18px; font-weight:700;
                 horizontal-stretch:1; horizontal-alignment:left; vertical-alignment:center;
             }
             for title[i] in ["复制", "打开日志"]: ToolbarBtn {
-                width:i == 0 ? 62px : 82px;fill:root.soft;
+                width:i == 0 ? 56px : 72px;fill:root.soft;
                 label:i == 0 && root.copied ? "已复制" : title;
                 ink:i == 0 && root.copied ? root.upload-color : root.accent;
                 hit=>{root.action(i == 0 ? "copy" : "open-log",0);}
@@ -622,7 +619,9 @@ export component Desktop inherits Window {
             content-width:max(self.visible-width,self.widest);
             private property<bool> follow: true;
             private property<int> revision: root.log-revision;
-            private property<length> row-height:line-size.preferred-height + 4px;
+            // Use the same whole-pixel stride for painting, scrolling and hit testing.
+            private property<length> pixel:1phx;
+            private property<length> row-height:round((line-size.preferred-height + 4px) / self.pixel) * self.pixel;
             function show-latest() {
                 if self.follow && root.log-first < 0 && root.logs.length > 0 {
                     self.ensure-row-visible(root.logs.length - 1, ScrollBehavior.instant);
@@ -640,12 +639,15 @@ export component Desktop inherits Window {
                 width:log-list.content-width;
                 height:log-list.row-height
                     + (i == root.logs.length - 1 && log-list.widest > log-list.visible-width ? 14px : 0px);
-                background:mod(i, 2) == 0 ? (root.dark ? #2b323b : #eef3f9) : root.panel;
-                if i >= root.log-first && i <= root.log-last: Rectangle {
-                    x:root.log-part.text.is-empty ? 0px : root.log-part.left;
-                    width:root.log-part.text.is-empty ? parent.width : root.log-part.right - root.log-part.left;
+                property<bool> selected:i >= root.log-first && i <= root.log-last;
+                property<color> highlight:root.dark ? #324e6b : #c9e3ff;
+                background:self.selected && root.log-part.text.is-empty ? self.highlight
+                    : mod(i, 2) == 0 ? (root.dark ? #2b323b : #eef3f9) : root.panel;
+                if self.selected && !root.log-part.text.is-empty: Rectangle {
+                    x:root.log-part.left;
+                    width:root.log-part.right - root.log-part.left;
                     height:log-list.row-height;
-                    background:root.dark ? #324e6b : #c9e3ff;
+                    background:parent.highlight;
                 }
                 stamp := Text {
                     x:root.stamp-x; y:2px; width:58px; font-size:root.log-size;

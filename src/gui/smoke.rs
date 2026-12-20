@@ -326,6 +326,17 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     drag(80., 202., 180., 280.);
     let selected = recent.selection(&w);
     ensure!(selected.lines().count() > 1, "多行正向拖选失败");
+    // Inspect the first selection frame, before scrolling can repaint a seam.
+    let frame = w.window().take_snapshot()?;
+    save("logs-selected", &frame)?;
+    let scale = w.window().scale_factor();
+    let at = |y: usize| frame.as_slice()[y * frame.width() as usize + (31. * scale) as usize];
+    let fill = at((235. * scale) as usize);
+    ensure!(
+        fill.b.saturating_sub(fill.r) > 35
+            && ((204. * scale) as usize..(278. * scale) as usize).all(|y| at(y) == fill),
+        "多行日志选区出现空隙"
+    );
     w.invoke_logs_changed(recent.push("12:00:03", "测试"));
     settle()?;
     ensure!(recent.selection(&w) == selected, "日志轮换时选区错位");
@@ -361,9 +372,9 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         }
     }
     ensure!(left.as_bytes() != right.as_bytes(), "日志无法水平滚动");
-    check_toolbar("copy-hover", 282.)?;
+    check_toolbar("copy-hover", 296.)?;
     check_toolbar("open-log-hover", 358.)?;
-    click(282., 72.);
+    click(296., 72.);
     w.set_copied(true);
     let _ = w.window().take_snapshot()?;
     click(358., 72.);

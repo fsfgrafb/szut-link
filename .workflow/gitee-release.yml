@@ -10,10 +10,8 @@ triggers:
     paths:
       precise:
         - Cargo.toml
-        - .workflow/gitee-release.yml
-        - tools/build/gitee_pull.mjs
 variables:
-  LINK_VERSION: '1.0.2'
+  LINK_VERSION: '1.0.3'
 stages:
   - name: fetch
     displayName: 拉取 GitHub 正式版
@@ -26,12 +24,18 @@ stages:
         displayName: 下载并核对六个附件
         nodeVersion: 24.13.0
         commands:
-          - node --use-env-proxy tools/build/gitee_pull.mjs "${LINK_VERSION}"
+          # The release plugin looks for individual files in the workspace root.
+          - node --use-env-proxy tools/build/gitee_pull.mjs "${LINK_VERSION}" && cp dist/gitee/* .
         artifacts:
           - name: VERIFIED_RELEASE
             path:
-              - ./dist/gitee
-            type: .tar.gz
+              - notes.md
+              - szut-link-gui.exe
+              - szut-link.exe
+              - szut-link-server.exe
+              - szut-link_${LINK_VERSION}_amd64.deb
+              - szut-link-server_${LINK_VERSION}_amd64.deb
+              - release.sig
         strategy:
           retry: '0'
           stepTimeout: 25
@@ -46,16 +50,16 @@ stages:
         displayName: 发布已校验的附件
         releaseName: SZUT Link v${LINK_VERSION}
         tagName: v${LINK_VERSION}
-        description: dist/gitee/notes.md
+        description: notes.md
         upstreamArtifact:
           - VERIFIED_RELEASE
         assertFiles:
-          - dist/gitee/szut-link-gui.exe
-          - dist/gitee/szut-link.exe
-          - dist/gitee/szut-link-server.exe
-          - dist/gitee/szut-link_${LINK_VERSION}_amd64.deb
-          - dist/gitee/szut-link-server_${LINK_VERSION}_amd64.deb
-          - dist/gitee/release.sig
+          - szut-link-gui.exe
+          - szut-link.exe
+          - szut-link-server.exe
+          - szut-link_${LINK_VERSION}_amd64.deb
+          - szut-link-server_${LINK_VERSION}_amd64.deb
+          - release.sig
         prerelease: false
         allowUpdate: false
         strategy:
