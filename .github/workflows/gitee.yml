@@ -13,13 +13,16 @@ concurrency:
 jobs:
   sync:
     if: github.ref == 'refs/heads/main' && github.repository == 'fsfgrafb/szut-link'
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+    runs-on: macos-15
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Mirror main and the latest published version
         env:
           GH_TOKEN: ${{ github.token }}
@@ -36,7 +39,7 @@ jobs:
           printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$GITEE_TOKEN"' > "$GIT_ASKPASS"
           chmod 700 "$GIT_ASKPASS"
           for attempt in 1 2 3; do
-            timeout 90 git -c credential.helper= -c http.version=HTTP/1.1 push \
+            git -c credential.helper= -c http.version=HTTP/1.1 -c http.lowSpeedLimit=128 -c http.lowSpeedTime=45 push \
               "https://fsfgrafb@gitee.com/$repo.git" HEAD:main "refs/tags/$tag" && break
             if [ "$attempt" = 3 ]; then exit 1; fi
             sleep 5

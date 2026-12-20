@@ -33,7 +33,8 @@ def publish(path, *, metadata=None, file=None):
     # Only send credentials in the request body, never in URLs or process arguments.
     token = os.environ["GITEE_TOKEN"]
     cmd = ["curl", "--fail", "--silent", "--show-error", "--http1.1",
-           "--connect-timeout", "15", "--max-time", "420", API + path]
+           "--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "90",
+           "--max-time", "1500" if file else "60", API + path]
     if file is not None:
         cmd += ["-H", "Expect:", "-F", "access_token=<-", "-F", f"file=@{file}",
                 "-w", "%{stderr}HTTP %{response_code} uploaded %{size_upload} bytes in %{time_total}s\n"]
@@ -50,8 +51,8 @@ def mirror(folder):
     if not re.fullmatch(r"v\d+\.\d+\.\d+", tag) or release["prerelease"] or release["draft"]:
         raise ValueError("Expected a stable release")
     version = tag[1:]
-    names = ["szut-link.exe", "szut-link-server.exe", f"szut-link_{version}_amd64.deb",
-             f"szut-link-server_{version}_amd64.deb", "release.sig", "szut-link-gui.exe"]
+    names = ["szut-link-gui.exe", "release.sig", "szut-link.exe", "szut-link-server.exe",
+             f"szut-link_{version}_amd64.deb", f"szut-link-server_{version}_amd64.deb"]
     expected = {a["name"]: a["digest"] for a in release["assets"]}
     files = {name: folder / "assets" / name for name in names}
     for name, file in files.items():
@@ -104,7 +105,7 @@ def mirror(folder):
             raise ValueError(f"Gitee attachment differs from GitHub: {name}")
         print("Verified", name, flush=True)
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(sync, names))
     if current.get("prerelease") or current["body"] != body:
         publish(path, metadata=dict(fields, prerelease=False))
