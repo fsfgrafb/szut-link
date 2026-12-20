@@ -135,6 +135,14 @@ with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
                     raise RuntimeError("Wintun did not start")
                 routes = subprocess.check_output(["route", "print", "-4"])
                 assert b"192.0.2.111" in routes
+                # Check the actual IPv4 MTU before exercising the fragmentation boundary.
+                interfaces = subprocess.check_output(
+                    ["netsh", "interface", "ipv4", "show", "subinterfaces"]
+                )
+                assert any(
+                    row[:1] == [b"1400"] and row[-1:] == [b"szut0"]
+                    for row in map(bytes.split, interfaces.splitlines())
+                ), "Expected szut0 IPv4 MTU 1400"
                 try:
                     exercise()
                 except OSError:

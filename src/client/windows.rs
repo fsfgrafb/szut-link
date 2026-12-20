@@ -60,15 +60,34 @@ pub(super) fn via_tun(ip: Ipv4Addr) -> Result<bool> {
     Ok(String::from_utf16_lossy(&alias[..len]).eq_ignore_ascii_case("szut0"))
 }
 
-fn connected(index: u32) -> bool {
+fn ipv4_interface(index: u32) -> Result<MIB_IPINTERFACE_ROW> {
     let mut interface = MIB_IPINTERFACE_ROW {
         Family: AF_INET,
         InterfaceIndex: index,
         ..Default::default()
     };
+    // SAFETY: the row specifies the address family and interface index.
+    check(unsafe { GetIpInterfaceEntry(&mut interface) })?;
+    Ok(interface)
+}
+
+fn connected(index: u32) -> bool {
     // A static on-link route may still be Alive after unplugging Ethernet.
     // Preserve existing routes if the OS cannot confirm a disconnection.
-    unsafe { GetIpInterfaceEntry(&mut interface) != 0 || interface.Connected }
+    ipv4_interface(index).map_or(true, |interface| interface.Connected)
+}
+
+fn set_tun_mtu(index: u32) -> Result<()> {
+    // wintun's set_mtu spawns netsh with its own visible console.
+    let mut interface = ipv4_interface(index)?;
+    if interface.NlMtu != udp_frag::MTU as u32 {
+        interface.NlMtu = udp_frag::MTU as u32;
+        // Windows requires zero here when writing IPv4 interface settings.
+        interface.SitePrefixLength = 0;
+        // SAFETY: use the row read from the live adapter, retaining its LUID.
+        check(unsafe { SetIpInterfaceEntry(&mut interface) })?;
+    }
+    Ok(())
 }
 
 fn sync(config: &Config, peer: IpAddr, index: u32) -> Result<usize> {
@@ -147,7 +166,7 @@ pub(super) async fn create_tun(
         .context("create Wintun adapter (administrator required)")?;
     let index = adapter.get_adapter_index()?;
     let session = Arc::new(adapter.start_session(0x400000)?);
-    adapter.set_mtu(udp_frag::MTU)?;
+    set_tun_mtu(index).context("configure Wintun IPv4 MTU")?;
     // A route may be visible before Windows has a usable source address.
     let mut row = MIB_UNICASTIPADDRESS_ROW::default();
     // SAFETY: all IP Helper calls use a local row and the live adapter index.
