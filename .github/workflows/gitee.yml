@@ -1,0 +1,40 @@
+name: Mirror release to Gitee
+on:
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      GITEE_TOKEN:
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: szut-link-gitee
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main' && github.repository == 'fsfgrafb/szut-link'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Mirror main and the latest published version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$GITEE_TOKEN"
+          repo=fsfgrafb/szut-link
+          gh api "repos/$repo/releases/latest" > "$RUNNER_TEMP/release.json"
+          tag=$(jq -r .tag_name "$RUNNER_TEMP/release.json")
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git merge-base --is-ancestor "$tag" HEAD
+          export GIT_ASKPASS="$RUNNER_TEMP/gitee-askpass"
+          printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$GITEE_TOKEN"' > "$GIT_ASKPASS"
+          chmod 700 "$GIT_ASKPASS"
+          git -c credential.helper= push "https://fsfgrafb@gitee.com/$repo.git" HEAD:main "refs/tags/$tag"
+          gh release download "$tag" --dir "$RUNNER_TEMP/assets"
+          python3 tools/build/gitee.py "$RUNNER_TEMP"

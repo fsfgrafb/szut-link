@@ -92,8 +92,8 @@ impl Config {
             "ui.theme must be system, light or dark"
         );
         ensure!(
-            config.update.source == "github",
-            "update.source must be github"
+            super::Update::SOURCES.contains(&config.update.source.as_str()),
+            "update.source must be gitee or github"
         );
         ensure!(
             matches!(

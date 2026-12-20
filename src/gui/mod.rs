@@ -30,7 +30,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-slint::slint! { #[edition = "1.19"] export { ChartTick, CodeState, Desktop, LinkState, LogEntry, LogTone, Peer, ScanState } from "app.slint"; }
+slint::slint! { #[edition = "1.19"] export { ChartTick, CodeState, Desktop, LinkState, LogEntry, LogSlice, LogTone, Peer, ScanState } from "app.slint"; }
 
 #[derive(Clone, Copy)]
 enum SignOut {
@@ -122,6 +122,7 @@ impl App {
             _ => 2,
         });
         w.invoke_apply_theme(w.get_theme() == 1 || w.get_theme() == 2 && platform::dark());
+        w.set_update_source(cfg.update_source_index());
         w.set_flags(model(flags.to_vec()));
         w.set_direct_available(
             cfg.settings
@@ -194,12 +195,12 @@ impl App {
         let s = single_line.trim();
         let now = chrono::Local::now();
         let stamp = now.format("%H:%M:%S").to_string();
+        let mut evicted = 0;
         if let Err(e) = self.session_log.append(&now, s) {
-            self.logs.push(&stamp, &format!("写入日志失败：{e}"));
+            evicted += self.logs.push(&stamp, &format!("写入日志失败：{e}"));
         }
-        self.logs.push(&stamp, s);
-        // Once the buffer is full an append no longer changes its length.
-        w.set_log_revision(w.get_log_revision().wrapping_add(1));
+        evicted += self.logs.push(&stamp, s);
+        w.invoke_logs_changed(evicted);
     }
     fn vpn(&self) -> bool {
         self.cfg
@@ -588,26 +589,28 @@ impl App {
                     self.stats.draw(w);
                 }
             }
+            "update-source" => {
+                self.cfg.set_update_source(i)?;
+                w.set_update_source(i as i32);
+            }
             "flag" => self.flag(w, i)?,
             "open-log" => {
                 Command::new("notepad.exe")
                     .arg(&self.session_log.0)
                     .spawn()?;
             }
-            "copy" => {
+            "copy" | "copy-all" => {
+                let text = if a == "copy" && w.get_log_first() >= 0 {
+                    self.logs.selection(w)
+                } else {
+                    self.logs.text()
+                };
+                if text.is_empty() {
+                    return Ok(());
+                }
                 w.set_copied(false);
-                let mut child = Command::new("clip.exe")
-                    .creation_flags(0x08000000)
-                    .stdin(Stdio::piped())
-                    .spawn()?;
-                let bytes = self
-                    .logs
-                    .text()
-                    .encode_utf16()
-                    .flat_map(u16::to_le_bytes)
-                    .collect::<Vec<_>>();
-                child.stdin.take().unwrap().write_all(&bytes)?;
-                ensure!(child.wait()?.success(), "复制失败");
+                clipboard_win::set_clipboard_string(&text.replace('\n', "\r\n"))
+                    .map_err(|e| anyhow::anyhow!("复制失败，{e}"))?;
                 w.set_copied(true);
             }
             "logout" => {

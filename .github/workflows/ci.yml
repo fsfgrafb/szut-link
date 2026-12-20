@@ -109,6 +109,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
     concurrency:
       group: szut-link-release
       cancel-in-progress: false
@@ -125,6 +127,7 @@ jobs:
           name: szut-link-windows-amd64
           path: dist
       - name: Publish verified binaries once per version
+        id: publish
         env:
           RELEASE_KEY: ${{ secrets.SZUT_RELEASE_SIGNING_KEY }}
           GH_TOKEN: ${{ github.token }}
@@ -160,9 +163,7 @@ jobs:
           {
             echo "### [Windows 图形客户端]($url/$win) | [Windows 命令行客户端]($url/$cli)"
             echo
-            echo "Windows x64 客户端任选一个即可独立运行。首次启动生成主节点和备用节点，已有配置保持不变。"
-            echo
-            echo "v0.6.0 及更早版本请手动下载一次，新版图形客户端支持签名自动更新。"
+            echo "Windows x64 客户端任选一个即可独立运行。"
             echo
             echo "[Windows 服务端（x64）]($url/$win_server) | [Debian 服务端（amd64）]($url/$server) | [Debian 客户端（amd64）]($url/$client) | [配置说明]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$tag/docs/CONFIG.md)"
             echo
@@ -176,3 +177,10 @@ jobs:
           # The updater reconstructs the signed message from the tag and downloaded GUI.
           gh release create "$tag" --target "$GITHUB_SHA" --title "SZUT Link $tag" \
             --notes-file notes.md "$win" "$cli" "$win_server" "$server" "$client" release.sig
+          echo 'published=true' >> "$GITHUB_OUTPUT"
+  mirror:
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    uses: ./.github/workflows/gitee.yml
+    secrets:
+      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}

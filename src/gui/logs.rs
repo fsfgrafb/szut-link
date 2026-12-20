@@ -1,5 +1,5 @@
-use super::{Desktop, LogEntry, LogTone};
-use slint::{Model, VecModel};
+use super::{Desktop, LogEntry, LogSlice, LogTone};
+use slint::{ComponentHandle, Model, VecModel};
 use std::{
     collections::VecDeque,
     fs,
@@ -98,7 +98,7 @@ impl FlowBuffer {
             }
             logs.0.extend(entries);
         }
-        w.set_log_revision(w.get_log_revision().wrapping_add(1));
+        w.invoke_logs_changed(excess as i32);
     }
 }
 
@@ -115,11 +115,24 @@ impl RecentLogs {
     pub fn bind(w: &Desktop) -> Self {
         let logs = Self::default();
         w.set_logs(logs.0.clone().into());
+        let rows = logs.0.clone();
+        let weak = w.as_weak();
+        w.on_log_slice(move |row, x, y| {
+            let (Some(w), Some(entry)) = (weak.upgrade(), rows.row_data(row as usize)) else {
+                return LogSlice::default();
+            };
+            // Use the actual font and DPI, and only measure during a single-line drag.
+            slice(&entry, x, y, w.get_stamp_x(), w.get_body_x(), |prefix| {
+                w.set_log_ruler(prefix.into());
+                w.get_log_ruler_width()
+            })
+        });
         logs
     }
 
-    pub fn push(&self, timestamp: &str, message: &str) {
-        if self.0.row_count() >= LIMIT {
+    pub fn push(&self, timestamp: &str, message: &str) -> i32 {
+        let full = self.0.row_count() >= LIMIT;
+        if full {
             self.0.remove(0);
         }
         self.0.push(LogEntry {
@@ -127,12 +140,25 @@ impl RecentLogs {
             message: message.into(),
             tone: tone(message),
         });
+        i32::from(full)
     }
 
     // Flatten only on copy; the view consumes incremental row notifications.
     pub fn text(&self) -> String {
+        self.range(0, self.0.row_count())
+    }
+
+    pub fn selection(&self, w: &Desktop) -> String {
+        let part = w.get_log_part();
+        if !part.text.is_empty() {
+            return part.text.to_string();
+        }
+        self.range(w.get_log_first() as usize, (w.get_log_last() + 1) as usize)
+    }
+
+    fn range(&self, start: usize, end: usize) -> String {
         let mut text = String::new();
-        for entry in self.0.iter() {
+        for entry in self.0.iter().take(end).skip(start) {
             if !text.is_empty() {
                 text.push('\n');
             }
@@ -141,6 +167,53 @@ impl RecentLogs {
             text.push_str(&entry.message);
         }
         text
+    }
+}
+
+// Find the two closest glyph boundaries. The timestamp and message have
+// separate origins in the view, but two spaces between them on the clipboard.
+fn slice(
+    entry: &LogEntry,
+    from: f32,
+    to: f32,
+    stamp_x: f32,
+    body_x: f32,
+    width: impl Fn(&str) -> f32,
+) -> LogSlice {
+    let line = format!("{}  {}", entry.timestamp, entry.message);
+    let stamp_end = entry.timestamp.len();
+    let body = stamp_end + 2;
+    let edges: Vec<_> = line
+        .char_indices()
+        .map(|(i, _)| i)
+        .filter(|&i| i != stamp_end + 1)
+        .chain([line.len()])
+        .collect();
+    let position = |i| match i {
+        0 => stamp_x,
+        i if i <= stamp_end => stamp_x + width(&line[..i]),
+        i if i == body => body_x,
+        i => body_x + width(&line[body..i]),
+    };
+    let nearest = |x| {
+        let next = edges
+            .partition_point(|&i| position(i) < x)
+            .min(edges.len() - 1);
+        let a = edges[next.saturating_sub(1)];
+        let b = edges[next];
+        let (left, right) = (position(a), position(b));
+        if x - left < right - x {
+            (a, left)
+        } else {
+            (b, right)
+        }
+    };
+    let (a, left) = nearest(from.min(to));
+    let (b, right) = nearest(from.max(to));
+    LogSlice {
+        text: line[a..b].into(),
+        left,
+        right,
     }
 }
 
@@ -180,6 +253,21 @@ fn tone(message: &str) -> LogTone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slice_tracks_utf8_and_the_gap_after_the_timestamp() {
+        let entry = LogEntry {
+            timestamp: "12:00:00".into(),
+            message: "测试 192.0.2.1".into(),
+            tone: LogTone::Normal,
+        };
+        let part = |a, b| slice(&entry, a, b, 14., 78., |s| s.chars().count() as f32 * 6.);
+        assert_eq!(part(90., 78.).text, "测试");
+        assert_eq!(part(96., 200.).text, "192.0.2.1");
+        assert_eq!(part(25., 89.).text, ":00:00  测试");
+        assert_eq!(part(-1., 200.).text, "12:00:00  测试 192.0.2.1");
+        assert!(part(240., 170.).text.is_empty());
+    }
 
     #[test]
     fn keeps_only_the_latest_rotated_log() -> std::io::Result<()> {

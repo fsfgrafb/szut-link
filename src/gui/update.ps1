@@ -16,7 +16,6 @@ if ([IO.Directory]::Exists($stage)) {
 function Confirm-Package([string]$tag, [IO.Stream]$stream) {
     if ($tag -cnotmatch '^v([0-9]+\.[0-9]+\.[0-9]+)\z') {throw 'Invalid release'}
     if ([version]$Matches[1] -le [version]$env:SZUT_VERSION) {throw 'Old release'}
-    # Older releases signed a ZIP digest using the same record format.
     if ($stream.ReadByte() -ne 0x4D -or $stream.ReadByte() -ne 0x5A) {throw 'Not an executable'}
     $stream.Position = 0
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -31,12 +30,17 @@ function Confirm-Package([string]$tag, [IO.Stream]$stream) {
     } finally { $rsa.Dispose() }
 }
 if ($env:SZUT_ACTION -eq 'fetch') {
-    # GitHub's public latest-release link works independently of shared REST quotas.
+    # Fetch from the selected host only. Validate the tag before building asset URLs.
     # Do not follow the redirect or execute a URL taken from its Location header.
     $failure = 10
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $request = [Net.HttpWebRequest]::Create('https://github.com/fsfgrafb/szut-link/releases/latest')
+        $base = switch -CaseSensitive ($env:SZUT_SOURCE) {
+            'gitee'  { 'https://gitee.com/fsfgrafb/szut-link/releases' }
+            'github' { 'https://github.com/fsfgrafb/szut-link/releases' }
+            default  { exit 11 }
+        }
+        $request = [Net.HttpWebRequest]::Create("$base/latest")
         $request.Method = 'HEAD'
         $request.UserAgent = 'SZUT-Link/' + $env:SZUT_VERSION
         $request.Timeout = 10000
@@ -46,7 +50,7 @@ if ($env:SZUT_ACTION -eq 'fetch') {
             $failure = 11
             if ([int]$response.StatusCode -notin 301,302,303,307,308) {exit 11}
             $url = [Uri]::new($request.RequestUri, $response.Headers['Location'])
-            if ($url.AbsoluteUri -cnotmatch '^https://github\.com/fsfgrafb/szut-link/releases/tag/(v([0-9]+\.[0-9]+\.[0-9]+))$') {exit 11}
+            if ($url.AbsoluteUri -cnotmatch ('^' + [regex]::Escape($base) + '/tag/(v([0-9]+\.[0-9]+\.[0-9]+))\z')) {exit 11}
             $tag = $Matches[1]
             $version = [version]$Matches[2]
         } finally { $response.Close() }
@@ -56,7 +60,7 @@ if ($env:SZUT_ACTION -eq 'fetch') {
         [IO.Directory]::CreateDirectory($stage) | Out-Null
         foreach ($file in $marker,$sig,$package) { [IO.File]::Delete($file) }
         $failure = 13
-        $download = 'https://github.com/fsfgrafb/szut-link/releases/download/' + $tag
+        $download = "$base/download/$tag"
         Invoke-WebRequest ($download + '/release.sig') -UseBasicParsing -OutFile $sig -TimeoutSec 15
         Invoke-WebRequest ($download + '/szut-link-gui.exe') -UseBasicParsing -OutFile $package -TimeoutSec 120
         $failure = 14

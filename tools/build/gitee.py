@@ -1,0 +1,80 @@
+"""Publish GitHub's existing assets. Retrying an interrupted run fills only missing files."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from urllib.error import HTTPError
+from urllib.request import urlopen
+
+
+REPO = "fsfgrafb/szut-link"
+API = f"https://gitee.com/api/v5/repos/{REPO}/releases"
+
+
+def read(path):
+    with urlopen(API + path, timeout=30) as response:
+        return json.load(response)
+
+
+def publish(path, *, metadata=None, file=None):
+    # Only send credentials in the request body, never in URLs or process arguments.
+    token = os.environ["GITEE_TOKEN"]
+    cmd = ["curl", "--fail", "--silent", "--show-error", "--max-time", "180", API + path]
+    if file is not None:
+        cmd += ["-F", "access_token=<-", "-F", f"file=@{file}"]
+        payload = token
+    else:
+        cmd += ["-X", "PATCH" if path else "POST", "--json", "@-"]
+        payload = json.dumps(dict(metadata, access_token=token))
+    return json.loads(subprocess.check_output(cmd, input=payload.encode()))
+
+
+def mirror(folder):
+    release = json.loads((folder / "release.json").read_bytes())
+    tag = release["tag_name"]
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag) or release["prerelease"] or release["draft"]:
+        raise ValueError("Expected a stable release")
+    version = tag[1:]
+    names = ["szut-link.exe", "szut-link-server.exe", f"szut-link_{version}_amd64.deb",
+             f"szut-link-server_{version}_amd64.deb", "release.sig", "szut-link-gui.exe"]
+    expected = {a["name"]: a["digest"] for a in release["assets"]}
+    files = {name: folder / "assets" / name for name in names}
+    for name, file in files.items():
+        if "sha256:" + hashlib.sha256(file.read_bytes()).hexdigest() != expected[name]:
+            raise ValueError(f"Unexpected GitHub digest for {name}")
+
+    body = release["body"].replace(f"https://github.com/{REPO}/releases/download/",
+                                   f"https://gitee.com/{REPO}/releases/download/")
+    fields = dict(tag_name=tag, name=release["name"], body=body)
+    try:
+        current = read(f"/tags/{tag}")
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+        current = publish("", metadata=dict(fields, prerelease=True, target_commitish="main"))
+    path = f"/{int(current['id'])}"
+    existing = {a["name"]: a for a in read(path + "/attach_files")}
+    for name, file in files.items():
+        if name not in existing:
+            print("Uploading", name, flush=True)
+            publish(path + "/attach_files", file=file)
+        # Check public downloads too, including assets left by a previous run.
+        url = f"https://gitee.com/{REPO}/releases/download/{tag}/{name}"
+        with urlopen(url, timeout=90) as response:
+            digest = hashlib.file_digest(response, "sha256").hexdigest()
+        if "sha256:" + digest != expected[name]:
+            raise ValueError(f"Gitee attachment differs from GitHub: {name}")
+        print("Verified", name, flush=True)
+    if current.get("prerelease") or current["body"] != body:
+        publish(path, metadata=dict(fields, prerelease=False))
+    if read("/latest")["tag_name"] != tag:
+        raise RuntimeError("Gitee has not exposed the latest version yet")
+    print(f"Published https://gitee.com/{REPO}/releases/tag/{tag}")
+
+
+if __name__ == "__main__":
+    mirror(Path(sys.argv[1]))

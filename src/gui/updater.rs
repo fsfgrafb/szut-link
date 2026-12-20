@@ -57,28 +57,29 @@ fn command(action: &str) -> Command {
 // The embedded updater returns only an error category or an HTTP status.
 fn failure_message(code: Option<i32>) -> String {
     match code {
-        Some(10) => "无法连接 GitHub 发布页".into(),
-        Some(11) => "GitHub 最新版本链接或版本号无效".into(),
+        Some(10) => "无法连接发布页".into(),
+        Some(11) => "最新版本链接或版本号无效".into(),
         Some(12) => "无法写入更新目录，请检查目录权限和磁盘空间".into(),
         Some(13) => "下载更新文件失败".into(),
         Some(14) => "更新包签名、版本或校验值不符，已拒绝安装".into(),
-        Some(15) => "访问 GitHub 超时".into(),
-        Some(16) => "GitHub 安全连接验证失败".into(),
-        Some(403) => "GitHub 拒绝访问或请求达到限额，HTTP 403".into(),
-        Some(404) => "找不到 GitHub 发布版本或更新文件，HTTP 404".into(),
-        Some(429) => "GitHub 请求过于频繁，HTTP 429".into(),
-        Some(status @ 400..=599) => format!("GitHub 请求失败，HTTP {status}"),
+        Some(15) => "请求超时".into(),
+        Some(16) => "安全连接验证失败".into(),
+        Some(403) => "拒绝访问或请求达到限额，HTTP 403".into(),
+        Some(404) => "找不到发布版本或更新文件，HTTP 404".into(),
+        Some(429) => "请求过于频繁，HTTP 429".into(),
+        Some(status @ 400..=599) => format!("请求失败，HTTP {status}"),
         Some(status) => format!("Windows PowerShell 检查失败，退出码 {status}"),
         None => "无法启动 Windows PowerShell".into(),
     }
 }
 
 // A successful fetch either finds no newer release or stages a verified package.
-fn check_message(code: Option<i32>, ready: bool) -> String {
+fn check_message(source: &str, code: Option<i32>, ready: bool) -> String {
+    let channel = if source == "gitee" { "Gitee" } else { "GitHub" };
     match (code, ready) {
         (Some(0), false) => "已是最新版本".into(),
         (Some(0), true) => "新版本已验证，将在下次启动时安装".into(),
-        (code, _) => format!("自动更新：{}", failure_message(code)),
+        (code, _) => format!("自动更新，{channel} {}", failure_message(code)),
     }
 }
 
@@ -106,7 +107,7 @@ fn handoff(mut installer: Command) -> bool {
 }
 
 pub fn start(app: &App) -> bool {
-    if awaiting_confirmation() || !app.flags[2] || app.cfg.settings.update.source != "github" {
+    if awaiting_confirmation() || !app.flags[2] {
         return false;
     }
     let tx = app.update_tx.clone();
@@ -122,7 +123,8 @@ pub fn start(app: &App) -> bool {
         let _ = tx.send("更新准备失败，保留当前版本".into());
         return false;
     }
-    let retry = app.state.join("update-check-failed");
+    let source = app.cfg.settings.update.source.clone();
+    let retry = app.state.join(format!("update-check-failed-{source}"));
     thread::spawn(move || {
         if fs::remove_file(stage.join("warning")).is_ok() {
             let _ = tx.send("更新未安装，保留当前版本".into());
@@ -138,13 +140,17 @@ pub fn start(app: &App) -> bool {
         {
             return;
         }
-        let code = command("fetch").status().ok().and_then(|s| s.code());
+        let code = command("fetch")
+            .env("SZUT_SOURCE", &source)
+            .status()
+            .ok()
+            .and_then(|s| s.code());
         if code == Some(0) {
             let _ = fs::remove_file(retry);
         } else {
             let _ = fs::write(retry, b"");
         }
-        let _ = tx.send(check_message(code, stage.join("ready").is_file()));
+        let _ = tx.send(check_message(&source, code, stage.join("ready").is_file()));
     });
     false
 }
@@ -155,9 +161,9 @@ mod tests {
 
     #[test]
     fn successful_check_distinguishes_current_and_staged_versions() {
-        assert_eq!(check_message(Some(0), false), "已是最新版本");
+        assert_eq!(check_message("gitee", Some(0), false), "已是最新版本");
         assert_eq!(
-            check_message(Some(0), true),
+            check_message("github", Some(0), true),
             "新版本已验证，将在下次启动时安装"
         );
     }
@@ -166,11 +172,18 @@ mod tests {
     fn failures_are_reported_even_with_a_stale_marker() {
         for ready in [false, true] {
             assert_eq!(
-                check_message(None, ready),
-                "自动更新：无法启动 Windows PowerShell"
+                check_message("gitee", None, ready),
+                "自动更新，Gitee 无法启动 Windows PowerShell"
             );
-            assert_eq!(check_message(Some(15), ready), "自动更新：访问 GitHub 超时");
-            assert!(check_message(Some(14), ready).contains("已拒绝安装"));
+            assert_eq!(
+                check_message("github", Some(15), ready),
+                "自动更新，GitHub 请求超时"
+            );
+            assert_eq!(
+                check_message("gitee", Some(15), ready),
+                "自动更新，Gitee 请求超时"
+            );
+            assert!(check_message("gitee", Some(14), ready).contains("已拒绝安装"));
         }
     }
 }

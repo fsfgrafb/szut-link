@@ -173,6 +173,81 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
             save(name, &pixels)?;
         }
     }
+    // Select a literal IP without relying on ASCII or CJK glyph widths.
+    let selection = RecentLogs::bind(&w);
+    selection.push("12:00:00", "192.0.2.1:443");
+    selection.push("12:00:01", "已连接");
+    selection.push("12:00:02", "已断开");
+    w.invoke_logs_changed(0);
+    settle()?;
+    let drag = |x, y, to_x, to_y| {
+        let button = PointerEventButton::Left;
+        hover(x, y);
+        w.window().dispatch_event(WindowEvent::PointerPressed {
+            position: slint::LogicalPosition::new(x, y),
+            button,
+        });
+        hover(to_x, to_y);
+        w.window().dispatch_event(WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(to_x, to_y),
+            button,
+        });
+    };
+    let message_x = 25. + w.get_body_x();
+    w.set_log_ruler("192.0.2.1".into());
+    let end = message_x + w.get_log_ruler_width();
+    drag(end, 127., message_x, 127.);
+    ensure!(
+        selection.selection(&w) == "192.0.2.1",
+        "无法单独选择日志中的地址"
+    );
+    // Force the in-window fallback when capturing a menu without a native event loop.
+    if preview_dir.is_some() && env::var_os("SLINT_NO_MUDA").is_some() {
+        let position = slint::LogicalPosition::new(135., 127.);
+        let button = PointerEventButton::Right;
+        hover(135., 127.);
+        w.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        w.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        settle()?;
+        save("logs-menu", &w.window().take_snapshot()?)?;
+        ensure!(selection.selection(&w) == "192.0.2.1", "右键重设了选区");
+        w.window().dispatch_event(WindowEvent::KeyPressed {
+            text: slint::platform::Key::Escape.into(),
+        });
+    }
+    drag(98., 169., 135., 127.);
+    ensure!(
+        selection.selection(&w) == selection.text(),
+        "多行反向拖选失败"
+    );
+    click(100., 127.);
+    ensure!(
+        w.get_log_first() == 0 && w.get_log_last() == 0,
+        "单击未选中当前日志"
+    );
+    use slint::platform::Key;
+    let key = |text: slint::SharedString| {
+        w.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        w.window().dispatch_event(WindowEvent::KeyReleased { text });
+    };
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    key("a".into());
+    key("c".into());
+    w.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    ensure!(
+        selection.selection(&w) == selection.text()
+            && seen.borrow_mut().pop() == Some(("copy".into(), 0)),
+        "日志全选或复制快捷键失效"
+    );
+    key(Key::Escape.into());
+    ensure!(w.get_log_first() < 0, "Esc 未取消日志选择");
     let recent = RecentLogs::bind(&w);
     for i in 0..1005 {
         recent.push("12:00:00", &format!("测试 {i}"));
@@ -207,20 +282,27 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     // Hosted runners may have no CJK fonts. Keep the color markers and
     // horizontal overflow measurable even if those glyphs are missing.
     recent.push("12:00:01", "错误标记：日志末尾 END");
-    w.set_log_revision(1);
+    w.invoke_logs_changed(1);
     ensure!(marker_visible()?, "日志未自动滚动至末尾");
     scroll(180.);
     ensure!(!marker_visible()?, "无法上翻日志");
     recent.push("12:00:02", "错误标记：新日志 NEW");
-    w.set_log_revision(2);
+    w.invoke_logs_changed(1);
     ensure!(!marker_visible()?, "新日志打断了历史阅读");
     scroll(-1000.);
     ensure!(marker_visible()?, "无法返回日志底部");
+    drag(80., 202., 180., 280.);
+    let selected = recent.selection(&w);
+    ensure!(selected.lines().count() > 1, "多行正向拖选失败");
+    w.invoke_logs_changed(recent.push("12:00:03", "测试"));
+    settle()?;
+    ensure!(recent.selection(&w) == selected, "日志轮换时选区错位");
+    key(Key::Escape.into());
     for _ in 0..30 {
         recent.push("12:00:03", "测试");
     }
     recent.push("12:00:04", "错误标记：继续跟随 FOLLOW");
-    w.set_log_revision(3);
+    w.invoke_logs_changed(31);
     ensure!(marker_visible()?, "日志未恢复跟随");
     w.set_page(0);
     let _ = w.window().take_snapshot()?;
@@ -230,7 +312,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         "12:00:05",
         "正在连接 WebVPN  This long node name exercises horizontal scrolling in the log viewer",
     );
-    w.set_log_revision(4);
+    w.invoke_logs_changed(1);
     let _ = marker_visible()?;
     let left = w.window().take_snapshot()?;
     w.window().dispatch_event(WindowEvent::PointerScrolled {
@@ -261,8 +343,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     save("theme-hover", &theme_preview)?;
     ensure!(w.get_theme() == theme_before, "悬停改变了主题设置");
     click(275., 137.);
-    for i in 0..4 {
-        let y = 211.0 + 58.0 * i as f32;
+    for (i, y) in [211., 269., 327., 443.].into_iter().enumerate() {
         let count = seen.borrow().len();
         click(60., y);
         click(210., y);
@@ -270,6 +351,20 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         ensure!(seen.borrow().len() == count, "点击设置行背景触发了开关 {i}");
         click(360., y);
     }
+    // A source can be chosen without enabling automatic updates.
+    w.set_flags(model(vec![false, true, false, true]));
+    let before = seen.borrow().len();
+    hover(350., 385.);
+    click(317., 385.);
+    ensure!(
+        seen.borrow().len() == before,
+        "悬停或点击间隙改变了更新渠道"
+    );
+    click(350., 385.);
+    w.set_update_source(1);
+    click(280., 385.);
+    w.set_update_source(0);
+    w.set_flags(model(vec![false, true, true, true]));
     let before = seen.borrow().len();
     click(210., 416.);
     click(310., 72.);
@@ -288,6 +383,8 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         ("flag", 1),
         ("flag", 2),
         ("flag", 3),
+        ("update-source", 1),
+        ("update-source", 0),
         ("logout", 0),
         ("page", 0),
     ];

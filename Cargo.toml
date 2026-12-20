@@ -34,6 +34,7 @@ webvpn = [
     "tokio-tungstenite/rustls-tls-webpki-roots",
 ]
 gui = [
+    "dep:clipboard-win",
     "dep:ipnet",
     "dep:tiny-skia",
     "dep:resvg",
@@ -100,6 +101,7 @@ libc={version="0.2",optional=true}
 netstack-smoltcp={version="0.2.5",optional=true}
 
 [target.'cfg(windows)'.dependencies]
+clipboard-win={version="5.5",optional=true}
 libloading={version="0.8",optional=true}
 wintun={version="0.5",optional=true}
 windows-sys={optional=true,version="0.61",features=["Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_Networking_WinSock"]}

@@ -4672,6 +4672,7 @@ dependencies = [
  "aes",
  "anyhow",
  "chrono",
+ "clipboard-win",
  "etherparse",
  "futures-util",
  "getrandom 0.3.4",

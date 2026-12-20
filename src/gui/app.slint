@@ -4,6 +4,7 @@ export enum ScanState { ended, loading, ready, scanned, verifying }
 export enum CodeState { idle, sending, sent, resend }
 export enum LogTone { normal, success, warning, error }
 export struct LogEntry { timestamp: string, message: string, tone: LogTone }
+export struct LogSlice { text: string, left: length, right: length }
 export struct Peer { label: string, latency: int }
 export struct ChartTick { label: string, center: float, alpha: float }
 component Btn inherits Rectangle {
@@ -146,7 +147,7 @@ export component Desktop inherits Window {
     public function close-nodes() {
         if node-popup.is-open { node-popup.close(); }
     }
-    changed page => { root.close-nodes(); }
+    changed page => { root.close-nodes(); root.clear-log-selection(); }
     // Only the presentation trails the selection. Quick clicks can retarget
     // the current animation without queuing work or delaying page changes.
     private property<float> page-cursor: page;
@@ -176,12 +177,45 @@ export component Desktop inherits Window {
     out property<bool> connected: link-state == LinkState.connected;
     in-out property<bool> enabled-now;
     in-out property<int> theme:2;
+    in property<int> update-source;
     in-out property<[bool]> flags;
     in-out property<[Peer]> peers;
     in-out property<Peer> current;
     in-out property<string> status;
     in property<[LogEntry]> logs;
-    in-out property<int> log-revision;
+    private property<int> log-revision;
+    private property<int> log-anchor: -1;
+    private property<int> log-caret: -1;
+    out property<int> log-first: min(log-anchor, log-caret);
+    out property<int> log-last: max(log-anchor, log-caret);
+    out property<LogSlice> log-part;
+    out property<length> stamp-x: 14px;
+    out property<length> body-x: 78px;
+    in property<string> log-ruler;
+    out property<length> log-ruler-width: ruler.preferred-width;
+    private property<length> log-size: 13px;
+    ruler := Text { visible:false; font-size:root.log-size; text:root.log-ruler; }
+    callback log-slice(int,length,length) -> LogSlice;
+    function select-lines(anchor:int, caret:int) {
+        root.log-anchor = anchor;
+        root.log-caret = caret;
+        root.log-part = {};
+    }
+    function clear-log-selection() { root.select-lines(-1, -1); }
+    function select-all-logs() {
+        if root.logs.length > 0 { root.select-lines(0, root.logs.length - 1); }
+    }
+    // The 1000-row ring may evict a whole batch while a selection is active.
+    public function logs-changed(evicted:int) {
+        if evicted > 0 && root.log-first >= 0 {
+            if root.log-last < evicted { root.clear-log-selection(); }
+            else {
+                root.log-anchor = max(0, root.log-anchor - evicted);
+                root.log-caret = max(0, root.log-caret - evicted);
+            }
+        }
+        root.log-revision += 1;
+    }
     in-out property<string> download-rate;
     in-out property<string> upload-rate;
     out property<color> download-color: dark ? #80b9ff : #2162bf;
@@ -582,6 +616,7 @@ export component Desktop inherits Window {
             x:0; y:log-toolbar.height + 14px; width:100%; height:parent.height - self.y;
             background:root.panel; border-radius:16px; border-width:1px; border-color:root.line;
         }
+        line-size := Text {visible:false;font-size:root.log-size;text:"00:00:00 日志";}
         log-list := ListView {
             x:1px; y:log-frame.y + 12px; width:log-frame.width - 2px; height:parent.height - self.y - 12px;
             horizontal-scrollbar-policy: as-needed;
@@ -589,8 +624,9 @@ export component Desktop inherits Window {
             content-width:max(self.visible-width,self.widest);
             private property<bool> follow: true;
             private property<int> revision: root.log-revision;
+            private property<length> row-height:line-size.preferred-height + 4px;
             function show-latest() {
-                if self.follow && root.logs.length > 0 {
+                if self.follow && root.log-first < 0 && root.logs.length > 0 {
                     self.ensure-row-visible(root.logs.length - 1, ScrollBehavior.instant);
                 }
             }
@@ -604,22 +640,100 @@ export component Desktop inherits Window {
                 init => {log-list.widest = max(log-list.widest,self.extent);}
                 changed extent => {log-list.widest = max(log-list.widest,self.extent);}
                 width:log-list.content-width;
-                height:max(stamp.preferred-height, event-text.preferred-height) + 4px
+                height:log-list.row-height
                     + (i == root.logs.length - 1 && log-list.widest > log-list.visible-width ? 14px : 0px);
                 background:mod(i, 2) == 0 ? (root.dark ? #2b323b : #eef3f9) : root.panel;
+                if i >= root.log-first && i <= root.log-last: Rectangle {
+                    x:root.log-part.text.is-empty ? 0px : root.log-part.left;
+                    width:root.log-part.text.is-empty ? parent.width : root.log-part.right - root.log-part.left;
+                    height:log-list.row-height;
+                    background:root.dark ? #324e6b : #c9e3ff;
+                }
                 stamp := Text {
-                    x:14px; y:2px; width:58px; font-size:13px;
+                    x:root.stamp-x; y:2px; width:58px; font-size:root.log-size;
                     text:entry.timestamp; color:root.dark ? #a1b1c4 : #52647a;
                     horizontal-alignment:left; vertical-alignment:top;
                 }
                 event-text := Text {
-                    x:stamp.x + stamp.width + 6px; y:stamp.y; width:self.preferred-width;
+                    x:root.body-x; y:stamp.y; width:self.preferred-width;
                     font-size:stamp.font-size;
                     text:entry.message; horizontal-alignment:left; vertical-alignment:top;
                     color: entry.tone == LogTone.success ? (root.dark ? #85d3b8 : #096449)
                         : entry.tone == LogTone.warning ? (root.dark ? #ebc581 : #885000)
                         : entry.tone == LogTone.error ? (root.dark ? #ff9d9d : #a52936)
                         : root.ink;
+                }
+            }
+        }
+        // A single pointer grab survives ListView recycling while dragging.
+        // Leave the two native scrollbar tracks and wheel events to the list.
+        log-menu := ContextMenuArea {
+            x:log-list.x; y:log-list.y; width:log-list.width; height:log-list.height;
+            Menu {
+                MenuItem { title:"复制"; enabled:root.log-first >= 0; activated=>{root.action("copy",0);} }
+                MenuItem { title:"全选"; enabled:root.logs.length > 0; activated=>{root.select-all-logs();} }
+                MenuItem { title:"复制全部"; enabled:root.logs.length > 0; activated=>{root.action("copy-all",0);} }
+                MenuSeparator {}
+                MenuItem { title:"跳至最新日志"; activated=>{root.clear-log-selection();log-list.follow=true;log-list.show-latest();} }
+            }
+            log-keys := FocusScope {
+                width:0px;height:0px;
+                init=>{self.focus();}
+                key-pressed(event)=>{
+                    if event.modifiers.control && (event.text=="a" || event.text=="A") {
+                        root.select-all-logs();return accept;
+                    }
+                    if event.modifiers.control && (event.text=="c" || event.text=="C") && root.log-first >= 0 {
+                        root.action("copy",0);return accept;
+                    }
+                    if event.text==Key.Escape {
+                        root.clear-log-selection();log-list.show-latest();return accept;
+                    }
+                    reject
+                }
+            }
+        }
+        drag := TouchArea {
+            x:log-list.x;y:log-list.y;mouse-cursor:text;
+            width:log-list.visible-width - (log-list.content-height > log-list.visible-height ? 14px : 0px);
+            height:log-list.visible-height - (log-list.content-width > log-list.visible-width ? 14px : 0px);
+            private property<int> log-row:floor((self.mouse-y - log-list.content-y) / log-list.row-height);
+            private property<length> log-column:self.mouse-x - log-list.content-x;
+            private property<length> start-x;
+            private property<bool> extending;
+            function extend() {
+                if root.log-anchor < 0 {return;}
+                root.log-caret = clamp(self.log-row,0,root.logs.length - 1);
+                if !self.extending && root.log-anchor == root.log-caret && abs(self.log-column - self.start-x) > 2px {
+                    root.log-part = root.log-slice(root.log-anchor, self.start-x, self.log-column);
+                } else {root.log-part = {};}
+            }
+            pointer-event(event)=>{
+                if event.kind == PointerEventKind.down {
+                    log-keys.focus();
+                    if event.button == PointerEventButton.left {
+                        self.extending = event.modifiers.shift && root.log-anchor >= 0;
+                        self.start-x = self.log-column;
+                        if self.log-row < 0 || self.log-row >= root.logs.length {
+                            root.clear-log-selection();log-list.show-latest();
+                        } else {root.select-lines(self.extending ? root.log-anchor : self.log-row,self.log-row);}
+                    } else if event.button == PointerEventButton.right && self.log-row >= 0 && self.log-row < root.logs.length
+                            && (self.log-row < root.log-first || self.log-row > root.log-last) {
+                        root.select-lines(self.log-row,self.log-row);
+                    }
+                } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.right {
+                    log-menu.show({x:self.mouse-x,y:self.mouse-y});
+                }
+            }
+            moved=>{if self.pressed {self.extend();}}
+            Timer {
+                running:drag.pressed && root.log-anchor >= 0 && (drag.mouse-y < 0px || drag.mouse-y > drag.height);
+                interval:50ms;
+                triggered=>{
+                    log-list.content-y = clamp(log-list.content-y + (drag.mouse-y < 0px ? log-list.row-height : -log-list.row-height),
+                        min(0px,log-list.visible-height - log-list.content-height),0px);
+                    log-list.follow = log-list.content-y + log-list.content-height <= log-list.visible-height + 2px;
+                    drag.extend();
                 }
             }
         }
@@ -662,10 +776,10 @@ export component Desktop inherits Window {
         }
         options := Rectangle {
             property<length> row-height:58px;
-            y:theme-card.y + theme-card.height + 14px;width:100%;height:4 * row-height;
+            y:theme-card.y + theme-card.height + 14px;width:100%;height:5 * row-height;
             background:root.panel;border-width:1px;border-color:root.line;border-radius:14px;
             for label[i] in ["开机自启","启用托盘图标","自动更新","记忆上次连接状态"]: Rectangle {
-                y:i * options.row-height;width:100%;height:options.row-height;
+                y:(i == 3 ? 4 : i) * options.row-height;width:100%;height:options.row-height;
                 if i>0: Rectangle {x:48px;y:0;width:parent.width - 64px;height:1px;background:root.line;}
                 Image {
                     x:16px;y:19px;width:20px;height:20px;colorize:root.muted;
@@ -689,6 +803,28 @@ export component Desktop inherits Window {
                         accessible-role:checkbox;accessible-label:label;accessible-checked:root.flags[i];
                         clicked=>{root.action("flag",i);}
                         accessible-action-default=>{root.action("flag",i);}
+                    }
+                }
+            }
+            Rectangle {
+                y:3 * options.row-height;width:100%;height:options.row-height;
+                Rectangle {x:48px;y:0;width:parent.width - 64px;height:1px;background:root.line;}
+                Image {x:16px;y:19px;width:20px;height:20px;source:@image-url("icons/node.svg");colorize:root.muted;}
+                Text {x:48px;height:100%;text:"更新渠道";color:root.ink;vertical-alignment:center;}
+                Rectangle {
+                    x:parent.width - self.width - 14px;y:11px;width:130px;height:36px;
+                    border-radius:11px;background:root.soft;
+                    channels := ChoiceStrip {
+                        x:3px;y:3px;width:parent.width - 6px;height:30px;gap:2px;
+                        labels:["Gitee","GitHub"];selected:root.update-source;
+                        highlight:root.panel;border-radius:9px;
+                        choose(i)=>{root.action("update-source",i);}
+                        for channel[i] in channels.labels: Text {
+                            x:i * channels.step;width:channels.cell-width;height:100%;
+                            horizontal-alignment:center;vertical-alignment:center;
+                            text:channel;font-family:"Segoe UI";font-size:14px;font-weight:600;
+                            color:channels.preview==i ? root.accent : root.muted;
+                        }
                     }
                 }
             }

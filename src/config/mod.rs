@@ -215,11 +215,14 @@ pub struct Update {
     pub enabled: bool,
     pub source: String,
 }
+impl Update {
+    pub const SOURCES: [&str; 2] = ["gitee", "github"];
+}
 impl Default for Update {
     fn default() -> Self {
         Self {
             enabled: true,
-            source: "github".into(),
+            source: Self::SOURCES[0].into(),
         }
     }
 }
