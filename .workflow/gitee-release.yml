@@ -34,7 +34,7 @@ stages:
             type: .tar.gz
         strategy:
           retry: '0'
-          stepTimeout: 10
+          stepTimeout: 25
   - name: publish
     displayName: 发布到 Gitee
     strategy: naturally
