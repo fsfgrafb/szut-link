@@ -2,7 +2,7 @@
 
 轻量级 IPv4 透明代理，支持单播 TCP、UDP 和 ICMP Echo（Ping）。默认转发 `10.0.0.0/8`，保留系统 DNS 和已有本地路由。
 
-[全部下载与校验值](https://github.com/fsfgrafb/szut-link/releases/latest) | [配置](docs/CONFIG.md) | [架构与构建](docs/DESIGN.md) | [测试与验收](docs/TESTING.md)
+[Gitee 下载](https://gitee.com/fsfgrafb/szut-link/releases/latest) | [GitHub 下载](https://github.com/fsfgrafb/szut-link/releases/latest) | [配置](docs/CONFIG.md) | [架构与构建](docs/DESIGN.md) | [测试与验收](docs/TESTING.md)
 
 ## Windows 客户端（x64）
 
@@ -19,7 +19,7 @@
 以下安装命令以 amd64 为例，版本号请按下载的文件名替换。
 
 ```sh
-sudo apt install ./szut-link_0.7.0_amd64.deb
+sudo apt install ./szut-link_1.0.0_amd64.deb
 sudo szut-link
 ```
 
@@ -36,7 +36,7 @@ Windows x64 下载 [`szut-link-server.exe`](https://github.com/fsfgrafb/szut-lin
 Debian 使用服务端安装包，配置文件为 `/etc/szut-link/server.toml`。
 
 ```sh
-sudo apt install ./szut-link-server_0.7.0_amd64.deb
+sudo apt install ./szut-link-server_1.0.0_amd64.deb
 sudo systemctl daemon-reload
 sudo systemctl enable --now szut-link-server
 ```

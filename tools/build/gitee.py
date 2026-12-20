@@ -55,9 +55,12 @@ def mirror(folder):
     except HTTPError as error:
         if error.code != 404:
             raise
+        current = None
+    # A pushed tag without a release can also return HTTP 200 with JSON null.
+    if current is None:
         current = publish("", metadata=dict(fields, prerelease=True, target_commitish="main"))
     path = f"/{int(current['id'])}"
-    existing = {a["name"]: a for a in read(path + "/attach_files")}
+    existing = {a["name"] for a in read(path + "/attach_files") or []}
     for name, file in files.items():
         if name not in existing:
             print("Uploading", name, flush=True)
