@@ -32,9 +32,10 @@ def read(path):
 def publish(path, *, metadata=None, file=None):
     # Only send credentials in the request body, never in URLs or process arguments.
     token = os.environ["GITEE_TOKEN"]
+    # At 10 KiB/s the GUI takes about 40 minutes. Reserve 5 minutes for verification.
     cmd = ["curl", "--fail", "--silent", "--show-error", "--http1.1",
            "--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "90",
-           "--max-time", "1500" if file else "60", API + path]
+           "--max-time", "3000" if file else "60", API + path]
     if file is not None:
         cmd += ["-H", "Expect:", "-F", "access_token=<-", "-F", f"file=@{file}",
                 "-w", "%{stderr}HTTP %{response_code} uploaded %{size_upload} bytes in %{time_total}s\n"]
