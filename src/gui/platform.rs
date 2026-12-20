@@ -10,6 +10,31 @@ use windows_sys::Win32::{
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 const TRAY: u32 = WM_APP + 141;
+
+// Native title-bar dragging enters a modal Windows loop that suspends
+// Slint's timers. Move the client directly while TouchArea holds capture.
+pub(super) fn enable_drag(w: &Desktop) {
+    let weak = w.as_weak();
+    let anchor = std::cell::Cell::new(None);
+    w.on_drag_window(move |start| {
+        let Some(w) = weak.upgrade() else { return };
+        let mut cursor = POINT::default();
+        // SAFETY: cursor points to a live, writable screen coordinate.
+        if unsafe { GetCursorPos(&mut cursor) } == 0 {
+            anchor.set(None);
+            return;
+        }
+        if start {
+            let pos = w.window().position();
+            anchor.set(Some((cursor.x - pos.x, cursor.y - pos.y)));
+        } else if let Some((x, y)) = anchor.get() {
+            let target = slint::PhysicalPosition::new(cursor.x - x, cursor.y - y);
+            if w.window().position() != target {
+                w.window().set_position(target);
+            }
+        }
+    });
+}
 pub static ACTION: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static TRAY_LOST: AtomicBool = AtomicBool::new(false);
@@ -162,13 +187,6 @@ unsafe extern "system" fn hook(
         if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Acquire) {
             TRAY_LOST.store(true, Ordering::Release);
         }
-        if w == 0
-            && l != 0
-            && matches!(msg, WM_MEASUREITEM | WM_DRAWITEM)
-            && tray_menu::handle(msg, l)
-        {
-            return 1;
-        }
         if msg == TRAY {
             let act = match l as u32 {
                 WM_LBUTTONUP => {
@@ -271,10 +289,7 @@ impl Tray {
         })
     }
     pub fn popup(&self, w: &Desktop, enabled: bool, peers: &[Peer], current: usize) {
-        let id = tray_menu::popup(self.data.hWnd, w, enabled, peers, current);
-        if id != 0 {
-            ACTION.store(id, Ordering::Release);
-        }
+        tray_menu::popup(self.data.hWnd, w, enabled, peers, current);
     }
     pub fn update(&mut self, enabled: bool, w: &Desktop) -> bool {
         if TRAY_LOST.swap(false, Ordering::AcqRel) {
@@ -343,6 +358,7 @@ impl Tray {
 }
 impl Drop for Tray {
     fn drop(&mut self) {
+        tray_menu::dismiss();
         self.remove()
     }
 }

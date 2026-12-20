@@ -1,12 +1,15 @@
 use super::*;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+type Samples = [[u64; 2]; 60];
+
 #[derive(Default)]
 pub struct Stats {
     history: std::collections::VecDeque<(Instant, u64, u64)>,
     pub since: Option<Instant>,
     duration: u64,
     totals: [u64; 2],
-    count: u64,
+    displayed: Option<Samples>,
+    timer: Rc<slint::Timer>,
 }
 pub fn model<T: Clone + 'static>(v: Vec<T>) -> slint::ModelRc<T> {
     std::rc::Rc::new(slint::VecModel::from(v)).into()
@@ -29,7 +32,6 @@ impl Stats {
             // Keep the last real sample, including on an immediate reconnect.
             self.record(Instant::now(), 0, 0);
         }
-        self.count = 0;
     }
 
     fn record(&mut self, now: Instant, up: u64, down: u64) {
@@ -88,11 +90,20 @@ impl Stats {
                 .unwrap_or(0)
         };
         let now = Instant::now();
-        self.duration = self.since.get_or_insert(now).elapsed().as_secs();
-        self.record(now, n(0), n(1));
-        self.count = n(3);
-        self.totals[0] += n(4);
-        self.totals[1] += n(5);
+        // A background report represents an interval average, not a burst
+        // preceded by four seconds of no traffic. Count its bytes only once.
+        let span = n(6).clamp(1, 60);
+        let up = n(0);
+        let down = n(1);
+        for age in (0..span).rev() {
+            if let Some(at) = now.checked_sub(Duration::from_secs(age)) {
+                self.since.get_or_insert(at);
+                self.record(at, up, down);
+            }
+        }
+        self.duration = self.since.unwrap_or(now).elapsed().as_secs();
+        self.totals[0] += n(3);
+        self.totals[1] += n(4);
     }
     pub fn rates(&self, w: &Desktop) {
         let (u, d) = match (self.since, self.history.back()) {
@@ -102,25 +113,66 @@ impl Stats {
         w.set_download_rate(format!("↓ {}/s", amount(d)).into());
         w.set_upload_rate(format!("↑ {}/s", amount(u)).into());
     }
+    pub fn pause(&mut self) {
+        self.timer.stop();
+        self.displayed = None;
+    }
     pub fn draw(&mut self, w: &Desktop) {
+        self.pause();
+        self.refresh(w);
+    }
+    pub fn refresh(&mut self, w: &Desktop) {
         let t = self.duration;
         w.set_metrics(model(vec![
             format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60).into(),
-            self.count.to_string().into(),
             amount(self.totals[0]).into(),
             amount(self.totals[1]).into(),
         ]));
-        let points = self.points(Instant::now());
+        let now = Instant::now();
+        // On restore, keep the last complete background interval at the
+        // right edge until the next report covers the pending partial one.
+        let end = match self.history.back() {
+            Some(&(at, _, _))
+                if self.displayed.is_none()
+                    && self.since.is_some()
+                    && now.duration_since(at) < Duration::from_millis(5500) =>
+            {
+                at
+            }
+            _ => now,
+        };
+        let points = self.points(end);
         self.rates(w);
-        let scale = ChartScale::new(points.iter().flatten().copied().max().unwrap());
-        let buffer = chart(
-            &points,
-            &scale,
-            w.window().scale_factor(),
-            [w.get_upload_color(), w.get_download_color()],
+        let previous = self.displayed.replace(points);
+        if previous.as_ref() == Some(&points) {
+            return;
+        }
+        self.timer.stop();
+        let transition = Transition::new(previous.unwrap_or(points), points);
+        if previous.is_none() || self.history.is_empty() {
+            transition.paint(w, 1.);
+            return;
+        }
+        let start = Instant::now();
+        let window = w.as_weak();
+        let timer = Rc::downgrade(&self.timer);
+        self.timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(33),
+            move || {
+                let Some(w) = window.upgrade() else { return };
+                let progress = (start.elapsed().as_secs_f32() / transition.seconds()).min(1.);
+                let visible = w.get_page() == 0 && !w.get_login() && !w.window().is_minimized();
+                if visible {
+                    transition.paint(&w, progress);
+                }
+                if (progress >= 1. || !visible)
+                    && let Some(timer) = timer.upgrade()
+                {
+                    timer.stop();
+                }
+            },
         );
-        w.set_chart_ticks(model(scale.labels.into_iter().map(Into::into).collect()));
-        w.set_chart(Image::from_rgba8_premultiplied(buffer));
     }
     pub fn preview(&mut self, w: &Desktop) {
         let now = Instant::now();
@@ -148,11 +200,104 @@ impl Stats {
     }
 }
 
-// Values are in whole units so even the midpoint needs at most one decimal.
+struct Transition {
+    old: Samples,
+    new: Samples,
+    from: ChartScale,
+    to: ChartScale,
+    scroll: bool,
+}
+
+impl Transition {
+    fn new(old: Samples, new: Samples) -> Self {
+        let scale = |p: &Samples| ChartScale::new(*p.iter().flatten().max().unwrap());
+        Self {
+            from: scale(&old),
+            to: scale(&new),
+            scroll: old[1..] == new[..59],
+            old,
+            new,
+        }
+    }
+
+    fn seconds(&self) -> f32 {
+        match self.from.ceiling.cmp(&self.to.ceiling) {
+            std::cmp::Ordering::Greater => 0.72,
+            std::cmp::Ordering::Less => 0.42,
+            std::cmp::Ordering::Equal => 0.30,
+        }
+    }
+
+    fn paint(&self, w: &Desktop, progress: f32) {
+        let t = progress * progress * (3. - 2. * progress);
+        let buffer = chart(
+            self,
+            t,
+            w.window().scale_factor(),
+            [w.get_upload_color(), w.get_download_color()],
+        );
+        if self.from.ceiling != self.to.ceiling || progress == 1. {
+            w.set_chart_ticks(model(self.ticks(t)));
+        }
+        w.set_chart(Image::from_rgba8_premultiplied(buffer));
+    }
+
+    fn ticks(&self, t: f32) -> Vec<ChartTick> {
+        // Interpolate pixels per byte, just like a retained sample in vertex().
+        let t = f64::from(t);
+        let pixels = 68. * ((1. - t) / self.from.ceiling as f64 + t / self.to.ceiling as f64);
+        // Doubling the step preserves every other grid line in place.
+        let mut step = 256u128;
+        while pixels * (step as f64) < 15. {
+            step *= 2;
+        }
+        let spacing = (pixels * step as f64) as f32;
+        let mut ticks = Vec::with_capacity(5);
+        for i in 0..=4 {
+            let center = 73.5 - spacing * i as f32;
+            let mut alpha = ((center - 1.5) / 4.).clamp(0., 1.);
+            if i % 2 == 1 {
+                alpha *= ((spacing - 15.) / 3.).clamp(0., 1.);
+            }
+            if alpha > 0. {
+                ticks.push(ChartTick {
+                    center,
+                    alpha,
+                    label: tick_label(step * i).into(),
+                });
+            }
+        }
+        ticks
+    }
+
+    // Slide matching points horizontally. Interpolate screen heights, so a
+    // large change in units cannot compress the whole zoom into the last frame.
+    fn vertex(&self, i: usize, channel: usize, t: f32, dpi: f32) -> (f32, f32) {
+        let shift = usize::from(self.scroll);
+        let j = i.saturating_sub(shift);
+        let a = self.from.y(self.old[i.min(59)][channel], dpi);
+        let b = self.to.y(self.new[j][channel], dpi);
+        (i as f32 - shift as f32 * t, a + (b - a) * t)
+    }
+}
+
+fn tick_label(bytes: u128) -> String {
+    if bytes == 0 {
+        return "0".into();
+    }
+    let mut unit = 1024u128;
+    for suffix in ["K", "M", "G", "T", "P", "E"] {
+        if bytes < 1024 * unit {
+            return format!("{}{suffix}", bytes as f64 / unit as f64);
+        }
+        unit *= 1024;
+    }
+    unreachable!("the largest tick fits in EiB/s")
+}
+
 // A 16 EiB/s ceiling is one byte beyond u64::MAX, hence the widened product.
 struct ChartScale {
     ceiling: u128,
-    labels: [String; 3],
 }
 
 impl ChartScale {
@@ -163,16 +308,10 @@ impl ChartScale {
             320, 400, 512, 640, 800,
         ];
         let mut unit = 1024u128;
-        // The live rates show the full units. Keep the axis to four glyphs.
-        for suffix in ["K", "M", "G", "T", "P", "E"] {
+        for _ in 0..6 {
             if let Some(&top) = STEPS.iter().find(|&&n| n * unit >= u128::from(peak)) {
                 return Self {
                     ceiling: top * unit,
-                    labels: [
-                        format!("{top}{suffix}"),
-                        format!("{}{suffix}", top as f32 / 2.0),
-                        "0".into(),
-                    ],
                 };
             }
             unit *= 1024;
@@ -181,17 +320,27 @@ impl ChartScale {
     }
 
     fn y(&self, sample: u64, dpi: f32) -> f32 {
-        // The three grid lines are centered at 5.5, 39.5 and 73.5 logical px.
+        // The plot spans 68 logical pixels above the zero line.
         let ratio = sample as f64 / self.ceiling as f64;
         (73.5 - 68.0 * ratio) as f32 * dpi
+    }
+}
+
+// Harmonic tangents flatten at extrema and at the edge of a zero plateau.
+// The Bezier controls stay inside each pair of samples, even for a single spike.
+fn tangent(left: f32, right: f32) -> f32 {
+    if left * right > 0. {
+        2. * left * right / (left + right)
+    } else {
+        0.
     }
 }
 
 // Match the physical size of the chart in app.slint. The software renderer
 // samples scaled images at integer positions, which can erase steep segments.
 fn chart(
-    points: &[[u64; 2]; 60],
-    scale: &ChartScale,
+    transition: &Transition,
+    progress: f32,
     dpi: f32,
     colors: [slint::Color; 2],
 ) -> SharedPixelBuffer<Rgba8Pixel> {
@@ -209,24 +358,55 @@ fn chart(
         line_join: LineJoin::Round,
         ..Default::default()
     };
+    let baseline = transition.to.y(0, dpi);
     let lines = [0, 1].map(|channel| {
         let mut path = PathBuilder::new();
-        for (i, sample) in points.iter().enumerate() {
-            let x = stroke.width / 2.0 + (width as f32 - stroke.width) * i as f32 / 59.0;
-            let y = scale.y(sample[channel], dpi);
-            if i == 0 {
-                path.move_to(x, y);
+        let last = 59 + usize::from(transition.scroll);
+        let point = |i| {
+            let (column, y) = transition.vertex(i, channel, progress, dpi);
+            let x = stroke.width / 2.0 + (width as f32 - stroke.width) * column / 59.0;
+            (x, y)
+        };
+        let (first, mut y) = point(0);
+        let mut x = first;
+        let mut slope = 0.;
+        path.move_to(x, y);
+        for i in 1..=last {
+            let (nx, ny) = point(i);
+            let next = tangent(ny - y, point((i + 1).min(last)).1 - ny);
+            if y == ny {
+                path.line_to(nx, ny);
             } else {
-                path.line_to(x, y);
+                // Flatten the cubic explicitly. The rasterizer otherwise loses
+                // coverage on nearly vertical segments at fractional DPI.
+                let dx = nx - x;
+                let left = if slope == 0. { 0.5 } else { 1. / 3. };
+                let right = if next == 0. { 0.5 } else { 1. / 3. };
+                for k in 1..8 {
+                    let t = k as f32 / 8.;
+                    let u = 1. - t;
+                    let a = 3. * t * u * u;
+                    let b = 3. * t * t * u;
+                    let blend = b + t * t * t;
+                    path.line_to(
+                        x + dx * (blend + a * left - b * right),
+                        y + (ny - y) * blend + (a * slope - b * next) / 3.,
+                    );
+                }
+                path.line_to(nx, ny);
             }
+            (x, y, slope) = (nx, ny, next);
         }
-        path.finish().unwrap()
+        let line = path.clone().finish().unwrap();
+        path.line_to(x, baseline);
+        path.line_to(first, baseline);
+        path.close();
+        (line, path.finish().unwrap())
     });
 
     // Close only the fills. Stroke both original paths last so overlapping
     // series never tint the other line or outline the sides of the chart.
-    let baseline = scale.y(0, dpi);
-    for (line, color) in lines.iter().zip(colors) {
+    for ((line, area), color) in lines.iter().zip(colors) {
         let bounds = line.bounds();
         if bounds.top() >= baseline {
             continue;
@@ -249,24 +429,9 @@ fn chart(
             anti_alias: true,
             ..Default::default()
         };
-        let mut area = PathBuilder::new();
-        // Start and finish on the baseline. Appending to push_path() would
-        // start a second contour and close the first along a diagonal.
-        area.move_to(bounds.left(), baseline);
-        for p in line.points() {
-            area.line_to(p.x, p.y);
-        }
-        area.line_to(bounds.right(), baseline);
-        area.close();
-        surface.fill_path(
-            &area.finish().unwrap(),
-            &fill,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+        surface.fill_path(area, &fill, FillRule::Winding, Transform::identity(), None);
     }
-    for (line, color) in lines.iter().zip(colors) {
+    for ((line, _), color) in lines.iter().zip(colors) {
         let mut paint = Paint {
             anti_alias: true,
             ..Default::default()
@@ -280,10 +445,17 @@ fn chart(
 pub fn qr(line: &str) -> Result<Image> {
     let (side, data) = line.split_once(' ').context("二维码无效")?;
     let n = side.parse::<usize>()?;
-    ensure!((21..=256).contains(&n) && data.len() == n * n, "二维码无效");
+    ensure!(
+        (29..=185).contains(&n) && n % 4 == 1 && data.len() == n * n,
+        "二维码无效"
+    );
     let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(n as u32, n as u32);
     for (p, b) in buf.make_mut_slice().iter_mut().zip(data.bytes()) {
-        let v = if b == b'1' { 0 } else { 255 };
+        let v = match b {
+            b'1' => 0,
+            b'0' => 255,
+            _ => anyhow::bail!("二维码无效"),
+        };
         *p = [v, v, v, 255].into();
     }
     Ok(Image::from_rgba8(buf))
@@ -293,13 +465,47 @@ pub fn qr(line: &str) -> Result<Image> {
 mod tests {
     use super::*;
     #[test]
+    fn smoothing_keeps_peaks_and_zeroes_exact() {
+        assert_eq!(tangent(10., -1.), 0.);
+        assert_eq!(tangent(-10., 0.), 0.);
+        for delta in [-10., -1., 0., 1., 10.] {
+            for neighbour in [-100., -1., 0., 1., 100.] {
+                let control = tangent(delta, neighbour) / 3.;
+                assert!((delta.min(0.)..=delta.max(0.)).contains(&control));
+            }
+        }
+    }
+    #[test]
+    fn peak_exit_moves_existing_samples_continuously() {
+        let new = [[512, 1024]; 60];
+        let mut old = new;
+        old[0][1] = 1 << 30;
+        let motion = Transition::new(old, new);
+        assert!(motion.scroll);
+        let mut prev = motion.vertex(20, 1, 0., 1.);
+        for frame in 1..=20 {
+            let p = motion.vertex(20, 1, frame as f32 / 20., 1.);
+            assert!(p.0 < prev.0 && p.1 < prev.1 && prev.1 - p.1 < 4.);
+            prev = p;
+        }
+        assert_eq!(prev, (19., 5.5));
+        assert_eq!(motion.vertex(60, 0, 1., 1.), (59., 39.5));
+    }
+
+    #[test]
+    fn tray_averages_cover_elapsed_seconds_without_multiplying_totals() {
+        let mut stats = Stats::default();
+        stats.add(&["10", "30", "4", "50", "150", "responding", "5"]);
+        assert_eq!(stats.totals, [50, 150]);
+        assert_eq!(&stats.points(Instant::now())[55..], &[[10, 30]; 5]);
+    }
+    #[test]
     fn disconnect_preserves_last_sample_and_adds_only_one_zero() {
         let mut stats = Stats::default();
-        stats.add(&["10", "20", "17", "4", "12", "24"]);
+        stats.add(&["10", "20", "17", "12", "24"]);
         stats.disconnected();
         stats.disconnected();
         assert_eq!(stats.totals, [12, 24]);
-        assert_eq!(stats.count, 0);
         assert!(stats.since.is_none());
         assert_eq!(&stats.points(Instant::now())[58..], &[[10, 20], [0, 0]]);
         stats.add(&["7", "9"]);
@@ -413,16 +619,37 @@ mod tests {
             (1024, "1K", "0.5K"),
             (1025, "2K", "1K"),
             (4800, "5K", "2.5K"),
-            (900 * 1024, "1M", "0.5M"),
+            (900 * 1024, "1M", "512K"),
             (3 << 20, "3M", "1.5M"),
             (116 << 20, "128M", "64M"),
-            (1 << 30, "1G", "0.5G"),
+            (1 << 30, "1G", "512M"),
             (u64::MAX, "16E", "8E"),
         ] {
             let scale = ChartScale::new(peak);
             assert!(scale.ceiling >= u128::from(peak));
-            assert_eq!(scale.labels, [top, half, "0"]);
-            assert!(scale.labels.iter().all(|label| label.len() <= 4));
+            assert_eq!(tick_label(scale.ceiling), top);
+            assert_eq!(tick_label(scale.ceiling / 2), half);
+        }
+    }
+
+    #[test]
+    fn grid_tracks_samples_and_changes_density_during_zoom() {
+        let new = [[2048, 5120]; 60];
+        let mut old = new;
+        old[0][1] = 8192;
+        let motion = Transition::new(old, new);
+        assert_ne!(motion.ticks(0.).len(), motion.ticks(1.).len());
+        for frame in 0..=20 {
+            let t = frame as f32 / 20.;
+            let ticks = motion.ticks(t);
+            assert_eq!(ticks[0].center, 73.5);
+            let tick = ticks.iter().find(|tick| tick.label == "2K").unwrap();
+            assert!((tick.center - motion.vertex(10, 0, t, 1.).1).abs() < 0.001);
+            assert!(
+                ticks
+                    .windows(2)
+                    .all(|pair| pair[0].center - pair[1].center >= 15.)
+            );
         }
     }
 
@@ -445,7 +672,7 @@ mod tests {
             slint::Color::from_rgb_u8(255, 0, 0),
             slint::Color::from_rgb_u8(0, 0, 255),
         ];
-        let image = chart(&points, &ChartScale::new(1024), 2.0, colors);
+        let image = chart(&Transition::new(points, points), 1., 2.0, colors);
         let w = image.width() as usize;
         let at = |x: usize, y: usize| image.as_slice()[y * w + x];
         for x in [w / 6, 5 * w / 6] {
@@ -474,11 +701,11 @@ mod tests {
     fn steep_lines_have_continuous_coverage_at_fractional_scale() {
         let mut points = [[0; 2]; 60];
         points[30][0] = 4096;
-        let scale = ChartScale::new(4096);
+        let transition = Transition::new(points, points);
         for (dpi, width, height) in [(1.0, 308, 78), (1.25, 385, 98), (1.5, 462, 117)] {
             let pixels = chart(
-                &points,
-                &scale,
+                &transition,
+                1.,
                 dpi,
                 [slint::Color::from_rgb_u8(0, 0, 0); 2],
             );
@@ -509,5 +736,8 @@ mod tests {
     #[test]
     fn reject_incomplete_qr() {
         assert!(qr("49 011").is_err());
+        assert!(qr(&format!("29 {}", "a".repeat(29 * 29))).is_err());
+        assert!(qr(&format!("30 {}", "1".repeat(30 * 30))).is_err());
+        assert!(qr(&super::super::smoke::qr_fixture()).is_ok());
     }
 }

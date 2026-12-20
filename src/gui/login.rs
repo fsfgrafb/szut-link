@@ -1,4 +1,4 @@
-use super::Desktop;
+use super::{CodeState, Desktop, ScanState};
 use anyhow::{Result, ensure};
 use std::{
     fs,
@@ -11,6 +11,32 @@ use windows_sys::Win32::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     },
 };
+
+pub(super) fn desktop() -> Result<Desktop> {
+    let w = Desktop::new()?;
+    w.on_filled(|field| !field.trim().is_empty() && !field.contains(['\r', '\n']));
+    Ok(w)
+}
+
+pub(super) fn reset_challenge(w: &Desktop) {
+    w.set_answer("".into());
+    w.set_activation_password("".into());
+    w.set_auth_busy(false);
+    w.set_auth_switching(false);
+    w.set_secret(false);
+    w.set_code_state(CodeState::Idle);
+    w.set_scan_state(ScanState::Ended);
+    w.set_qr(Default::default());
+}
+
+// Order matches the scan buttons in app.slint.
+pub(super) fn scan_command(provider: usize) -> Option<&'static str> {
+    match provider {
+        0 => Some("wecom-ui"),
+        1 => Some("wechat-ui"),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(super) enum Method {
@@ -102,11 +128,7 @@ impl LoginPrefs {
             }
             .into(),
         );
-        w.set_answer("".into());
-        w.set_activation_password("".into());
-        w.set_auth_busy(false);
-        w.set_secret(false);
-        w.set_qr(Default::default());
+        reset_challenge(w);
     }
 }
 

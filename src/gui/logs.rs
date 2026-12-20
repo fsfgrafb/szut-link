@@ -1,6 +1,13 @@
 use super::{Desktop, LogEntry, LogTone};
 use slint::{Model, VecModel};
-use std::{fs, io::Write, path::PathBuf, rc::Rc};
+use std::{
+    collections::VecDeque,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
 
 const LIMIT: usize = 1000;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -15,14 +22,83 @@ impl SessionLog {
         time: &chrono::DateTime<chrono::Local>,
         message: &str,
     ) -> std::io::Result<()> {
-        if fs::metadata(&self.0).is_ok_and(|file| file.len() >= MAX_BYTES) {
-            fs::rename(&self.0, self.0.with_extension("log.1"))?;
+        Self::write(&self.0, &format!("{}  {message}", time.format("%F %T")))
+    }
+
+    fn write(path: &Path, batch: &str) -> std::io::Result<()> {
+        // Serialize rotation with the tunnel's separate stdout reader.
+        static WRITE: Mutex<()> = Mutex::new(());
+        let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        if fs::metadata(path).is_ok_and(|file| file.len() >= MAX_BYTES) {
+            fs::rename(path, path.with_extension("log.1"))?;
         }
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&self.0)?;
-        writeln!(file, "{}  {}", time.format("%F %T"), message)
+            .open(path)?;
+        writeln!(file, "{batch}")
+    }
+}
+
+// Never queue more than one screen history while the UI is busy. File output
+// happens on the pipe reader and still receives every batch.
+#[derive(Clone, Default)]
+pub(super) struct FlowBuffer(Arc<Mutex<VecDeque<String>>>);
+
+impl FlowBuffer {
+    pub fn receive(&self, path: &Path, line: &str) {
+        let batch = line.replace('\t', "\n");
+        let error = SessionLog::write(path, &batch).err();
+        let mut pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for row in batch.lines() {
+            if pending.len() == LIMIT {
+                pending.pop_front();
+            }
+            pending.push_back(row.to_owned());
+        }
+        if let Some(e) = error {
+            if pending.len() == LIMIT {
+                pending.pop_front();
+            }
+            pending.push_back(format!(
+                "{}  写入日志失败：{e}",
+                chrono::Local::now().format("%F %T")
+            ));
+        }
+    }
+
+    pub fn drain(&self, logs: &RecentLogs, w: &Desktop) {
+        let batch = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        if batch.is_empty() {
+            return;
+        }
+        let entries: Vec<_> = batch
+            .iter()
+            .filter_map(|row| {
+                let message = row.get(21..)?;
+                Some(LogEntry {
+                    timestamp: row.get(11..19)?.into(),
+                    message: message.into(),
+                    tone: tone(message),
+                })
+            })
+            .collect();
+        let excess = (logs.0.row_count() + entries.len()).saturating_sub(LIMIT);
+        if excess > 32 {
+            logs.0.set_vec(
+                logs.0
+                    .iter()
+                    .skip(excess)
+                    .chain(entries)
+                    .collect::<Vec<_>>(),
+            );
+        } else {
+            for _ in 0..excess {
+                logs.0.remove(0);
+            }
+            logs.0.extend(entries);
+        }
+        w.set_log_revision(w.get_log_revision().wrapping_add(1));
     }
 }
 
@@ -73,8 +149,10 @@ fn tone(message: &str) -> LogTone {
     if contains(&[
         "重试",
         "中断",
+        "异常断开",
         "过期",
         "警告",
+        "偏高",
         "未安装",
         "不可用",
         "未完成",

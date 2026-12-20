@@ -17,6 +17,7 @@ pub use crate::config::client::{Access, Config, Node};
 
 use std::net::IpAddr;
 
+mod flow_log;
 mod health;
 #[cfg(test)]
 mod route_tests;
@@ -268,15 +269,25 @@ pub async fn probe(node: &Node, cookie: &str) -> Result<Duration> {
 }
 
 pub struct Monitor {
+    writer: flow_log::Writer,
     enabled: bool,
+    foreground: tokio::sync::watch::Receiver<bool>,
+    control: tokio::sync::watch::Sender<bool>,
     ready_since: Option<std::time::Instant>,
 }
 impl Monitor {
     pub fn new(enabled: bool) -> Self {
+        let (control, foreground) = tokio::sync::watch::channel(true);
         Self {
+            writer: flow_log::Writer::new(enabled),
             enabled,
+            control,
+            foreground,
             ready_since: None,
         }
+    }
+    pub fn visibility(&self) -> tokio::sync::watch::Sender<bool> {
+        self.control.clone()
     }
     pub fn uptime(&self) -> Duration {
         self.ready_since.map(|t| t.elapsed()).unwrap_or_default()
@@ -357,6 +368,8 @@ pub async fn run(
             Duration::from_secs(config.pong_timeout_secs),
         ));
         let mut streams = streams::Streams::default();
+        let mut journal = monitor.writer.session();
+        let open_timeout = Duration::from_secs(config.flow_open_timeout_secs);
         let mut commands = Commands::new(&out);
         let slot = out.reserve();
         tokio::pin!(slot);
@@ -371,7 +384,6 @@ pub async fn run(
         let mut report = std::time::Instant::now();
         let mut health = health::Health::new(report);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
         loop {
             tokio::select! {
                 _=&mut stop=>{
@@ -392,12 +404,13 @@ pub async fn run(
                         commands.close(probe_id)?;
                         rtt="timeout".into();
                     }
-                    if monitor.enabled && report.elapsed().as_millis()>=900{
+                    let report_ms = if *monitor.foreground.borrow() { 900 } else { 4900 };
+                    if monitor.enabled && report.elapsed().as_millis() >= report_ms {
                         let elapsed=report.elapsed().as_secs_f64();
                         let sent=up.replace(0);
                         let received=down.replace(0);
                         let health_state=if health.responding() {"responding"} else {"silent"};
-                        eprintln!("STATS {} {} {} {} {} {} {}",(sent as f64/elapsed) as u64,(received as f64/elapsed) as u64,rtt,streams.flows.len()+udp_ids.len(),sent,received,health_state);
+                        eprintln!("STATS {} {} {} {} {} {} {:.0}",(sent as f64/elapsed) as u64,(received as f64/elapsed) as u64,rtt,sent,received,health_state,elapsed);
                         report=std::time::Instant::now();
                     }
                     // READY comes from the node. No UDP payload leaves it.
@@ -411,16 +424,24 @@ pub async fn run(
                         commands.post(Outbound{ msg: Message::Ping(Default::default()), sent:Some(sent) })?;
                     }
                     echoes.retain(|_,v|v.created.elapsed().as_secs()<6);
-                    let expired:Vec<u32>=last_seen.iter().filter_map(|(&i,t):(&u32,&std::time::Instant)|(t.elapsed().as_secs()>=config.udp_idle_secs).then_some(i)).collect();
+                    let expired:Vec<u32>=last_seen.iter().filter_map(|(&i,t):(&u32,&std::time::Instant)|
+                        (t.elapsed().as_secs()>=config.udp_idle_secs || journal.timed_out(i,open_timeout)).then_some(i)).collect();
                     for i in expired{
                         if let Some(pair)=addresses.remove(&i){udp_ids.remove(&pair);}
                         last_seen.remove(&i);
+                        journal.end(i,false);
                         commands.close(i)?;
                     }
                 }
-                Some(done)=streams.jobs.join_next()=>{streams.finish(done?, &mut commands)?;}
+                Some(done)=streams.jobs.join_next()=>{
+                    let done=done?;
+                    journal.end(done.1,done.2.is_err());
+                    streams.finish(done,&mut commands)?;
+                }
                 Some((stream,_,_))=listener.next()=>{
-                    streams.open(stream,&mut id,&mut commands,&out,config)?;
+                    if let Some(target)=streams.open(stream,&mut id,&mut commands,&out,config)? {
+                        journal.pending(id,TCP,target);
+                    }
                 }
                 Some(req)=echo_rx.recv()=>{
                     if echoes.len()<128{
@@ -442,6 +463,7 @@ pub async fn run(
                     }
                     if known.is_none(){
                         id=i;
+                        journal.pending(id,UDP,dest);
                         udp_ids.insert(pair,id);
                         addresses.insert(id,pair);
                     }
@@ -462,15 +484,22 @@ pub async fn run(
                     }
                     else if let Some(&(src,dest))=addresses.get(&frame.id){
                         match frame.op{
+                            READY=>journal.ready(frame.id),
                             DATA=>{
                                 last_seen.insert(frame.id,std::time::Instant::now());
                                 let n=reply_udp(&tun,dest,src,&frame.data).await?;
                                 down.set(down.get()+n as u64);
                             }
-                            CLOSE=>{addresses.remove(&frame.id);udp_ids.remove(&(src,dest));last_seen.remove(&frame.id);}
+                            CLOSE=>{
+                                journal.end(frame.id,frame.data.as_ref()==UDP_ERROR);
+                                addresses.remove(&frame.id);udp_ids.remove(&(src,dest));last_seen.remove(&frame.id);
+                            }
                             _=>{}
                         }
-                    }else{dispatch(&mut streams.flows,frame,&mut commands)?;}
+                    }else{
+                        if frame.op==READY {journal.ready(frame.id);}
+                        dispatch(&mut streams.flows,frame,&mut commands)?;
+                    }
                 }
             }
         }

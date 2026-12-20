@@ -22,6 +22,8 @@ const UDP: u8 = 2;
 const DATA: u8 = 3;
 const FIN: u8 = 4;
 const CLOSE: u8 = 5;
+// An empty CLOSE remains a normal UDP shutdown. Older peers ignore the body.
+const UDP_ERROR: &[u8] = b"error";
 const READY: u8 = 6;
 const CREDIT: u8 = 7;
 const ECHO: u8 = 8;
@@ -261,6 +263,9 @@ fn finish(id: u32, result: Result<()>, flows: &mut Flows, commands: &mut Command
     if let Some(flow) = flows.remove(&id) {
         if let Err(e) = result {
             commands.failed(flow.kind, id, &e);
+            if flow.kind == UDP {
+                return commands.post(packet(CLOSE, id, UDP_ERROR));
+            }
         }
         commands.close(id)?;
     }
@@ -340,6 +345,24 @@ mod tests {
         assert!(!commands.waiting());
         assert!(commands.datagram(1, None, b"next")?);
         assert_eq!(&queue.try_recv()?.msg.into_data()[5..], b"next");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn udp_close_marks_only_socket_errors() -> Result<()> {
+        let (tx, mut out) = mpsc::channel(2);
+        let mut commands = Commands::new(&tx);
+        let mut flows = Flows::new();
+        for (id, result, expected) in [
+            (1, Ok(()), &[][..]),
+            (2, Err(anyhow::anyhow!("socket error")), UDP_ERROR),
+        ] {
+            let _rx = register(&mut flows, id, UDP);
+            finish(id, result, &mut flows, &mut commands)?;
+            let frame = out.try_recv()?.msg.into_data();
+            assert_eq!(frame[0], CLOSE);
+            assert_eq!(&frame[5..], expected);
+        }
         Ok(())
     }
 

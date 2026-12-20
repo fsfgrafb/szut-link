@@ -15,6 +15,7 @@ Copy-Item "$root/driver/wintun/LICENSE.txt" "$stage/Wintun-LICENSE.txt"
 Copy-Item target/release/szut-link.exe $stage
 Copy-Item target/release/szut-link-gui.exe $stage
 Copy-Item README.md $stage
+Copy-Item src/gui/TDesign-LICENSE.txt $stage
 
-$files = 'szut-link.exe','szut-link-gui.exe','wintun.dll','Wintun-LICENSE.txt','README.md'
+$files = 'szut-link.exe','szut-link-gui.exe','wintun.dll','Wintun-LICENSE.txt','TDesign-LICENSE.txt','README.md'
 Compress-Archive -LiteralPath ($files | ForEach-Object { Join-Path $stage $_ }) -DestinationPath "$root/szut-link-windows-amd64.zip" -Force

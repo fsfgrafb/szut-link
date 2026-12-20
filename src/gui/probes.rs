@@ -59,7 +59,7 @@ impl Pool {
             let path = config.path.clone();
             thread::Builder::new().spawn(move || {
                 cli().map_or(PROBE_FAILED, |mut cmd| {
-                    cmd.arg("-c").arg(path).args(["--node", &name, "probe"]);
+                    cmd.arg("-c").arg(path).args(["--node", &name, "probe-ui"]);
                     probe_result(capture(cmd, stop))
                 })
             })

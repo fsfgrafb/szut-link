@@ -105,6 +105,7 @@ pub async fn desktop(dir: &Path, source: CodeSource) -> Result<()> {
         let step = match label {
             "Email or mobile" => "ACCOUNT",
             ACTIVATION_PROMPT => "PASSWORD",
+            "Existing verification code: " => "EXISTING",
             _ => "CODE",
         };
         println!("PROMPT {step}");
@@ -123,10 +124,15 @@ pub async fn desktop(dir: &Path, source: CodeSource) -> Result<()> {
     persist(&dir.join("webvpn.cookie"), &session)
 }
 
-pub async fn scan(dir: &Path, gui: bool) -> Result<()> {
-    use szut_link::webvpn::wechat::Event;
+pub async fn scan(
+    dir: &Path,
+    provider: szut_link::webvpn::scan::Provider,
+    gui: bool,
+) -> Result<()> {
+    use szut_link::webvpn::scan::Event;
     let session = Session::new(None)?;
-    let login = session.wechat(|event| {
+    let (approve, approval) = std::sync::mpsc::sync_channel(1);
+    let notify = |event: Event<'_>| {
         match event {
             Event::Image { side, bits } if gui => println!("QR {side} {bits}"),
             Event::Image { side, bits } => {
@@ -144,22 +150,40 @@ pub async fn scan(dir: &Path, gui: bool) -> Result<()> {
                     }
                     text.push_str("\x1b[0m\n");
                 }
-                println!("{text}请用微信扫码并在手机上确认");
+                println!("{text}请用{}扫码并在手机上确认", provider.label());
             }
-            Event::Status(status) => println!("{status}"),
+            Event::Scanned if gui => println!("SCANNED"),
+            Event::Verifying if gui => {
+                // Only the currently displayed QR may commit a session. The
+                // GUI drops stdin on refresh, cancel, or provider change.
+                println!("SCAN_VERIFYING");
+                std::io::stdout().flush()?;
+                approval
+                    .recv_timeout(Duration::from_secs(10))
+                    .context("扫码已取消")?;
+            }
+            Event::Expired if gui => println!("SCAN_WAITING"),
+            Event::Scanned => println!("已扫码，请在手机上确认"),
+            Event::Verifying => println!("正在验证 WebVPN 会话"),
+            Event::Expired => println!("二维码已过期"),
         }
         std::io::stdout().flush()?;
         Ok(())
-    });
+    };
     if gui {
+        let login = session.scan_until_cancelled(provider, notify);
         let (tx, rx) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
-            let _ = std::io::stdin().read_line(&mut String::new());
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).is_ok() && line.trim() == "VERIFY" {
+                let _ = approve.send(());
+                let _ = std::io::stdin().read_line(&mut String::new());
+            }
             let _ = tx.send(());
         });
         tokio::select! {result=login=>result?,_=rx=>anyhow::bail!("扫码已取消")}
     } else {
-        login.await?;
+        session.scan(provider, notify).await?;
     }
     persist(&dir.join("webvpn.cookie"), &session)?;
     println!("WebVPN 登录成功");

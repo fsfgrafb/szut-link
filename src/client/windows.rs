@@ -57,9 +57,22 @@ pub(super) fn via_tun(ip: Ipv4Addr) -> Result<bool> {
     Ok(String::from_utf16_lossy(&alias[..len]).eq_ignore_ascii_case("szut0"))
 }
 
+fn connected(index: u32) -> bool {
+    let mut interface = MIB_IPINTERFACE_ROW {
+        Family: AF_INET,
+        InterfaceIndex: index,
+        ..Default::default()
+    };
+    // A static on-link route may still be Alive after unplugging Ethernet.
+    // Preserve existing routes if the OS cannot confirm a disconnection.
+    unsafe { GetIpInterfaceEntry(&mut interface) != 0 || interface.Connected }
+}
+
 fn sync(config: &Config, peer: IpAddr, index: u32) -> Result<usize> {
     let mut table = Vec::new();
     let mut ours = HashMap::new();
+    // Cache only for this snapshot. A reconnect must restore LAN priority.
+    let mut links = HashMap::new();
     // SAFETY: GetIpForwardTable2 supplies NumEntries IPv4 rows, copied before FreeMibTable.
     unsafe {
         let mut ptr = std::ptr::null_mut();
@@ -77,7 +90,12 @@ fn sync(config: &Config, peer: IpAddr, index: u32) -> Result<usize> {
                 if row.Protocol == MIB_IPPROTO_NETMGMT && row.Metric == 3 {
                     ours.insert(net, *row);
                 }
-            } else if !ip.is_multicast() && !ip.is_broadcast() {
+            } else if !ip.is_multicast()
+                && !ip.is_broadcast()
+                && *links
+                    .entry(row.InterfaceIndex)
+                    .or_insert_with(|| connected(row.InterfaceIndex))
+            {
                 table.push(net);
             }
         }

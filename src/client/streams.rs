@@ -19,12 +19,12 @@ impl Streams {
         commands: &mut Commands,
         out: &Out,
         config: &Config,
-    ) -> Result<()> {
+    ) -> Result<Option<SocketAddr>> {
         // smoltcp still sees retransmitted SYNs so it can repeat its SYN-ACK.
         // Its listener may give us another stream for the same live tuple.
         let pair = (*stream.local_addr(), *stream.remote_addr());
         if !self.active.insert(pair) {
-            return Ok(());
+            return Ok(None);
         }
         let id = last.checked_add(1).context("exhausted flow ids")?;
         *last = id;
@@ -40,12 +40,13 @@ impl Streams {
             };
             (pair, id, result)
         });
-        Ok(())
+        Ok(Some(pair.1))
     }
 
-    pub fn finish(&mut self, (pair, id, result): Done, commands: &mut Commands) -> Result<()> {
+    pub fn finish(&mut self, (pair, id, _): Done, commands: &mut Commands) -> Result<()> {
         self.active.remove(&pair);
-        super::finish(id, result, &mut self.flows, commands)
+        // Client errors were already recorded by the nonblocking flow journal.
+        super::finish(id, Ok(()), &mut self.flows, commands)
     }
 }
 

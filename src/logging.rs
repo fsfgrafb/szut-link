@@ -70,6 +70,16 @@ fn append(dir: &std::path::Path, line: &str) -> std::io::Result<()> {
     }
     Ok(())
 }
+#[cfg(feature = "client")]
+pub(crate) fn flow_batch(batch: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{batch}");
+    if let Some(dir) = DIRECTORY.get()
+        && let Err(e) = append(dir, batch)
+    {
+        eprintln!("log: {e}");
+    }
+}
 pub fn log(message: &str) {
     let stamp = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
     if std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none() {

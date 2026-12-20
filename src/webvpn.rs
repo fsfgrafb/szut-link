@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod login_tests;
+pub mod scan;
 pub mod wechat;
+mod wecom;
 use aes::{
     Aes128,
     cipher::{Block, BlockEncrypt, KeyInit},
@@ -51,6 +53,7 @@ use reqwest::{
 use std::{sync::Arc, time::Duration};
 
 const ROOT: &str = "https://webvpn.szut.edu.cn";
+const WEBVPN_SERVICE: &str = "https://webvpn.szut.edu.cn/login?cas_login=true";
 const CAS: &str = "/https/77726476706e69737468656265737421f3f652d2342a7d44300d8db9d6562d/cas/";
 const PROBE: &str = "/http/77726476706e69737468656265737421a1a70fcd7f7e3b02305adbf5/";
 const TICKET: &str = "wengine_vpn_ticketwebvpn_szut_edu_cn";
@@ -277,10 +280,12 @@ impl Session {
             .unwrap_or("");
         if response.status().is_redirection() {
             let url = self.root.join(location)?;
-            if url.path().ends_with("/indexcs/simple.jsp")
-                && url.query_pairs().any(|(k, v)| k == "loginErr" && v == "0")
-            {
-                return Ok(true);
+            if url.origin() == self.root.origin() && url.path().ends_with("/indexcs/simple.jsp") {
+                let mut results = url.query_pairs().filter(|(key, _)| key == "loginErr");
+                if results.next().is_some_and(|(_, value)| value == "0") && results.next().is_none()
+                {
+                    return Ok(true);
+                }
             }
             if url.path().ends_with("/login") {
                 return Ok(false);
@@ -322,10 +327,11 @@ impl Session {
     }
 
     async fn prepare(&self) -> Result<(String, String)> {
-        let login = format!(
-            "{}login?service=https%3A%2F%2Fwebvpn.szut.edu.cn%2Flogin%3Fcas_login%3Dtrue",
-            self.root.join(CAS)?
-        );
+        let mut login = self.root.join(CAS)?.join("login")?;
+        login
+            .query_pairs_mut()
+            .append_pair("service", WEBVPN_SERVICE);
+        let login = login.to_string();
         let get = |url: String| async move {
             self.client
                 .get(url)

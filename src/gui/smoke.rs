@@ -1,6 +1,14 @@
 //! Offline UI checks. Only entered by --smoke without --tun.
 use super::*;
 
+// An ordinary QR containing just the text "SZUT Link test".
+pub(super) fn qr_fixture() -> String {
+    let bits = include_str!("../../tools/test/qr.txt")
+        .lines()
+        .collect::<String>();
+    format!("29 {bits}")
+}
+
 pub(super) fn offline(w: Desktop) -> Result<()> {
     w.show()?;
     // Smoke runs before winit enters its event loop. Apply the test DPI
@@ -25,7 +33,21 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         );
     }
     let mut stats = Stats::default();
-    stats.add(&["25", "43", "5", "2", "30", "45"]);
+    stats.add(&["25", "43", "5", "30", "45"]);
+    stats.draw(&w);
+    // Keep the numbers live during a zoom, and ensure a hidden window
+    // cannot receive a late frame from the previous transition.
+    let before_zoom = w.get_chart();
+    stats.add(&["512", "65536", "5", "512", "65536"]);
+    stats.refresh(&w);
+    thread::sleep(Duration::from_millis(90));
+    slint::platform::update_timers_and_animations();
+    let middle = w.get_chart();
+    ensure!(middle != before_zoom, "曲线过渡未启动");
+    stats.pause();
+    thread::sleep(Duration::from_millis(80));
+    slint::platform::update_timers_and_animations();
+    ensure!(middle == w.get_chart(), "后台仍在绘图");
     stats.draw(&w);
     w.set_flags(model(vec![false, true, true, true]));
     // Exercise pointer routing, including the first click after leaving the title.
@@ -57,16 +79,20 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     if let Some(folder) = env::var_os("SZUT_SMOKE_PREVIEW") {
         let preview = RecentLogs::bind(&w);
         for (time, message) in [
-            ("21:04:14", "客户端已启动"),
-            ("21:06:55", "登录成功"),
-            ("21:06:56", "转发已连接"),
-            ("21:07:02", "连接中断，正在重试"),
-            ("21:07:02", "无法创建 Wintun 网卡，请检查管理员权限及驱动"),
-            ("21:07:03", "第 1 次重试将在 1.0 秒后进行"),
-            ("21:07:03", "第 2 次重试将在 2.1 秒后进行"),
-            ("21:07:06", "转发已连接"),
-            ("21:17:06", "登录态已续期"),
-            ("21:24:16", "转发已断开"),
+            ("13:16:04", "客户端已启动"),
+            ("13:16:05", "已是最新版本"),
+            ("13:17:52", "登录失败（请检查账号和验证码）"),
+            ("13:18:21", "登录成功"),
+            ("13:18:21", "正在连接主节点"),
+            ("13:18:25", "已连接主节点"),
+            ("13:18:26", "TCP 建立 192.0.2.10:443"),
+            ("13:18:26", "UDP 建立 192.0.2.20:25565"),
+            ("13:18:27", "TCP 连接失败 192.0.2.30:8080"),
+            ("13:18:28", "TCP 断开 192.0.2.10:443"),
+            ("13:18:29", "UDP 断开 192.0.2.20:25565"),
+            ("13:18:29", "转发已断开"),
+            ("13:18:36", "正在连接主节点"),
+            ("13:18:40", "已连接主节点"),
         ] {
             preview.push(time, message);
         }
@@ -91,15 +117,85 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
             .eq((5..1005).map(|i| format!("12:00:00  测试 {i}"))),
         "日志顺序或条数错误"
     );
+    // A red final row is a visible marker even after the model reaches its cap.
+    let marker_visible = || -> Result<bool> {
+        for _ in 0..3 {
+            let _ = w.window().take_snapshot()?;
+            slint::platform::update_timers_and_animations();
+        }
+        let pixels = w.window().take_snapshot()?;
+        Ok(pixels
+            .as_slice()
+            .iter()
+            .filter(|p| p.r.saturating_sub(p.g) > 60)
+            .count()
+            > 20)
+    };
+    let scroll = |delta_y| {
+        w.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(200., 300.),
+            delta_x: 0.,
+            delta_y,
+        })
+    };
+    recent.push("12:00:01", "错误标记：日志末尾");
+    w.set_log_revision(1);
+    ensure!(marker_visible()?, "日志未自动滚动至末尾");
+    scroll(180.);
+    ensure!(!marker_visible()?, "无法上翻日志");
+    recent.push("12:00:02", "错误标记：新日志");
+    w.set_log_revision(2);
+    ensure!(!marker_visible()?, "新日志打断了历史阅读");
+    scroll(-1000.);
+    ensure!(marker_visible()?, "无法返回日志底部");
+    for _ in 0..30 {
+        recent.push("12:00:03", "测试");
+    }
+    recent.push("12:00:04", "错误标记：继续跟随");
+    w.set_log_revision(3);
+    ensure!(marker_visible()?, "日志未恢复跟随");
+    w.set_page(0);
     let _ = w.window().take_snapshot()?;
+    w.set_page(1);
+    ensure!(marker_visible()?, "重新进入日志页未显示最新日志");
+    recent.push(
+        "12:00:05",
+        "正在连接  WebVPN  这是一个很长的测试节点名称，用来检查横向滚动条和长日志显示",
+    );
+    w.set_log_revision(4);
+    let _ = marker_visible()?;
+    let left = w.window().take_snapshot()?;
+    w.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: slint::LogicalPosition::new(200., 300.),
+        delta_x: -120.,
+        delta_y: 0.,
+    });
+    thread::sleep(Duration::from_millis(240));
+    slint::platform::update_timers_and_animations();
+    let right = w.window().take_snapshot()?;
+    if let Some(folder) = env::var_os("SZUT_SMOKE_PREVIEW") {
+        for (name, pixels) in [("logs-left", &left), ("logs-right", &right)] {
+            fs::write(
+                PathBuf::from(&folder).join(format!(
+                    "{name}-{}-{}.rgba",
+                    pixels.width(),
+                    pixels.height()
+                )),
+                pixels.as_bytes(),
+            )?;
+        }
+    }
+    ensure!(left.as_bytes() != right.as_bytes(), "日志无法水平滚动");
     click(282., 72.);
+    w.set_copied(true);
+    let _ = w.window().take_snapshot()?;
     click(358., 72.);
     click(345., nav_y);
     ensure!(w.get_page() == 2, "设置页点击失败");
     let _ = w.window().take_snapshot()?;
-    click(275., 87.);
+    click(275., 119.);
     for i in 0..4 {
-        let y = 153.0 + 66.0 * i as f32;
+        let y = 177.0 + 58.0 * i as f32;
         let count = seen.borrow().len();
         click(60., y);
         click(210., y);
@@ -108,21 +204,25 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         click(360., y);
     }
     let before = seen.borrow().len();
-    click(60., 416.);
-    ensure!(seen.borrow().len() == before, "退出登录按钮越界");
     click(210., 416.);
+    click(310., 72.);
+    ensure!(seen.borrow().len() == before, "退出登录按钮越界");
+    click(358., 72.);
     click(75., nav_y);
     ensure!(w.get_page() == 0, "首页点击失败");
     let expected = [
         ("power", 0),
+        ("page", 1),
         ("copy", 0),
         ("open-log", 0),
+        ("page", 2),
         ("theme", 0),
         ("flag", 0),
         ("flag", 1),
         ("flag", 2),
         ("flag", 3),
         ("logout", 0),
+        ("page", 0),
     ];
     ensure!(
         seen.borrow()
@@ -209,7 +309,14 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         "连接中无法取消"
     );
     w.set_link_state(LinkState::Connected);
+    let _ = snapshot("power-start")?;
+    thread::sleep(Duration::from_millis(75));
+    slint::platform::update_timers_and_animations();
+    let fade = snapshot("power-fade")?;
+    thread::sleep(Duration::from_millis(150));
+    slint::platform::update_timers_and_animations();
     let ready = snapshot("power-ready")?;
+    ensure!(fade.as_bytes() != ready.as_bytes(), "接通颜色过渡未更新");
     ensure!(
         spinning.as_bytes() != ready.as_bytes(),
         "连接完成后按钮未变化"
@@ -291,36 +398,65 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     }
     w.set_login(true);
     w.set_tab(0);
-    w.set_qr_pending(true);
+    w.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(40., 300.),
+    });
+    w.set_scan_state(ScanState::Loading);
     let loading = snapshot("loading")?;
     thread::sleep(Duration::from_millis(160));
     slint::platform::update_timers_and_animations();
     let next = snapshot("loading-next")?;
     ensure!(loading.as_bytes() != next.as_bytes(), "加载动画未更新");
-    w.set_qr_pending(false);
+    w.set_scan_state(ScanState::Ended);
     let ended = snapshot("scan-ended")?;
     ensure!(
         ended.as_bytes() != next.as_bytes(),
         "扫码结束后仍显示加载状态"
     );
-    // A synthetic test pattern only. Never export an actual login QR code.
-    let pattern: String = (0..29 * 29)
-        .map(|i| {
-            let (x, y) = (i % 29, i / 29);
-            if (4..25).contains(&x) && (4..25).contains(&y) && (x + y) % 2 == 0 {
-                '1'
-            } else {
-                '0'
-            }
-        })
-        .collect();
-    w.set_qr(stats::qr(&format!("29 {pattern}"))?);
+    w.set_qr(stats::qr(&qr_fixture())?);
+    w.set_scan_state(ScanState::Ready);
     let filled = snapshot("qr-size")?;
     ensure!(filled.as_bytes() != next.as_bytes(), "二维码未显示");
+    w.set_scan_state(ScanState::Scanned);
+    let scanned = snapshot("scanned")?;
+    w.set_scan_state(ScanState::Verifying);
+    let verifying = snapshot("verifying")?;
+    ensure!(
+        scanned.as_bytes() != filled.as_bytes() && scanned.as_bytes() != verifying.as_bytes(),
+        "未区分扫码和确认登录"
+    );
     let before = seen.borrow().len();
-    click(60., 457.);
-    ensure!(seen.borrow().len() == before, "刷新按钮越界");
+    click(179., 457.);
+    click(210., 115.);
+    ensure!(seen.borrow().len() == before, "验证中不应切换登录方式");
+    w.set_scan_state(ScanState::Ready);
+    ensure!(w.get_scan_provider() == 1, "默认扫码方式应为微信");
+    click(241., 457.);
     click(210., 457.);
+    click(125., 300.);
+    ensure!(
+        seen.borrow().len() == before,
+        "重复选择、按钮间隙或二维码边缘误触"
+    );
+    click(179., 457.);
+    w.set_scan_provider(0);
+    let _ = snapshot("qr-wecom")?;
+    click(179., 457.);
+    click(241., 457.);
+    ensure!(
+        seen.borrow()[before..] == [("provider".into(), 0), ("provider".into(), 1)],
+        "扫码方式切换无响应"
+    );
+    w.set_scan_provider(1);
+    w.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(125., 300.),
+    });
+    let _ = w.window().take_snapshot()?;
+    thread::sleep(Duration::from_millis(160));
+    slint::platform::update_timers_and_animations();
+    let hovered = snapshot("qr-hover")?;
+    ensure!(hovered.as_bytes() != filled.as_bytes(), "刷新图标未浮现");
+    click(210., 304.);
     ensure!(
         seen.borrow().last() == Some(&("refresh-qr".into(), 0)),
         "刷新按钮无响应"
@@ -337,7 +473,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         !w.get_expanded() && seen.borrow().last() == Some(&("node".into(), 0)),
         "登录时无法选择直连节点"
     );
-    click(210., 471.);
+    click(210., 318.);
     ensure!(
         seen.borrow().last() == Some(&("refresh-qr".into(), 0)),
         "混合节点刷新按钮无响应"
@@ -371,14 +507,74 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
         Ok(())
     };
     w.set_tab(1);
+    let before = seen.borrow().len();
+    w.set_account("  ".into());
+    w.set_answer("123456".into());
+    let _ = snapshot("no-account")?;
+    click(300., 290.);
+    click(210., 367.);
     w.set_account("10000000000".into());
+    w.set_answer("".into());
     login_preview("phone")?;
+    let enter = || {
+        for event in [
+            WindowEvent::KeyPressed {
+                text: slint::platform::Key::Return.into(),
+            },
+            WindowEvent::KeyReleased {
+                text: slint::platform::Key::Return.into(),
+            },
+        ] {
+            w.window().dispatch_event(event);
+        }
+    };
+    click(123., 290.);
+    enter();
+    click(210., 367.);
+    ensure!(seen.borrow().len() == before, "空表单触发了登录或发码");
+    click(300., 290.);
+    ensure!(
+        seen.borrow().last() == Some(&("code".into(), 0)),
+        "无法获取验证码"
+    );
+    w.set_code_state(CodeState::Sent);
+    let _ = snapshot("code-sent")?;
+    click(300., 290.);
+    ensure!(seen.borrow().len() == before + 1, "发送完成后重复发码");
+    slint::platform::update_timers_and_animations();
+    thread::sleep(Duration::from_millis(3100));
+    slint::platform::update_timers_and_animations();
+    ensure!(!w.get_copied(), "复制反馈未恢复");
+    ensure!(
+        w.get_code_state() == CodeState::Resend,
+        "发码反馈未按时恢复"
+    );
+    let _ = snapshot("code-resend")?;
+    click(300., 290.);
+    ensure!(seen.borrow().len() == before + 2, "无法重新发送");
+    w.set_code_state(CodeState::Idle);
     click(123., 290.);
     w.window()
         .dispatch_event(WindowEvent::KeyPressed { text: "5".into() });
     w.window()
         .dispatch_event(WindowEvent::KeyReleased { text: "5".into() });
     ensure!(w.get_answer() == "5", "验证码输入失败");
+    enter();
+    ensure!(seen.borrow().len() == before + 3, "填写验证码后回车未提交");
+    click(210., 367.);
+    ensure!(
+        seen.borrow().len() == before + 4 && seen.borrow().last() == Some(&("submit".into(), 0)),
+        "完整表单无法提交"
+    );
+    w.set_auth_busy(true);
+    let _ = snapshot("login-pending")?;
+    click(210., 367.);
+    enter();
+    ensure!(
+        seen.borrow().len() == before + 4 && w.get_answer() == "5" && !w.get_can_request(),
+        "登录等待期间应保留验证码并禁止重复提交"
+    );
+    w.set_auth_busy(false);
     w.invoke_apply_theme(false);
     ensure!(
         w.get_answer() == "5" && w.get_account() == "10000000000",
@@ -409,6 +605,11 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     }
     w.set_secret(true);
     w.set_answer("".into());
+    w.set_activation_password("  ".into());
+    let _ = snapshot("empty-activation")?;
+    let before = seen.borrow().len();
+    click(210., 432.);
+    ensure!(seen.borrow().len() == before, "空白密码触发激活");
     w.set_activation_password("test".into());
     login_preview("activate")?;
     let _ = snapshot("activation")?;

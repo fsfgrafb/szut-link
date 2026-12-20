@@ -1,6 +1,8 @@
 /target/
 __pycache__/
 *.log
+*.log.1
+login.dat
 /dist/
 
 # Local lab tests and authentication state

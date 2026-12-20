@@ -20,23 +20,27 @@ pub(super) enum Msg {
     Done(bool),
 }
 pub(super) struct Task {
+    pub flows: logs::FlowBuffer,
     pub mode: Mode,
     pub input: Option<ChildStdin>,
     pub rx: mpsc::Receiver<Msg>,
     pub cancel: mpsc::Sender<()>,
 }
 impl Task {
-    pub fn start(mut cmd: Command, mode: Mode) -> Result<Self> {
+    pub fn start(cmd: Command, mode: Mode) -> Result<Self> {
+        Self::launch(cmd, mode, None)
+    }
+    pub fn tunnel(cmd: Command, log: PathBuf) -> Result<Self> {
+        Self::launch(cmd, Mode::Tunnel, Some(log))
+    }
+    fn launch(mut cmd: Command, mode: Mode, log: Option<PathBuf>) -> Result<Self> {
         // Tunnel control events and STATS share one ordered pipe. Reading
         // two streams here would allow stale statistics after a disconnect.
-        let output = if mode == Mode::Tunnel {
-            Stdio::null()
-        } else {
-            Stdio::piped()
-        };
+        let flows = logs::FlowBuffer::default();
+        let sink = flows.clone();
         let mut child = cmd
             .stdin(Stdio::piped())
-            .stdout(output)
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
         let input = child.stdin.take();
@@ -49,7 +53,11 @@ impl Task {
                 if let Some(stdout) = stdout {
                     scope.spawn(|| {
                         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                            let _ = tx.send(Msg::Line(line));
+                            if let Some(path) = &log {
+                                sink.receive(path, &line);
+                            } else {
+                                let _ = tx.send(Msg::Line(line));
+                            }
                         }
                     });
                 }
@@ -63,6 +71,7 @@ impl Task {
             let _ = tx.send(Msg::Done(ok));
         });
         Ok(Self {
+            flows,
             mode,
             input,
             rx,

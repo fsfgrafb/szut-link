@@ -21,6 +21,20 @@ fn icons() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=src/gui/logo.svg");
     println!("cargo:rerun-if-changed=src/gui/app.slint");
+    for name in ["home", "logs", "settings"] {
+        let path = format!("src/gui/{name}.svg");
+        println!("cargo:rerun-if-changed={path}");
+        let tree =
+            usvg::Tree::from_data(&fs::read(path).unwrap(), &usvg::Options::default()).unwrap();
+        let mut pm = Pixmap::new(68, 68).unwrap();
+        let scale = 68. / tree.size().width();
+        resvg::render(&tree, Transform::from_scale(scale, scale), &mut pm.as_mut());
+        fs::write(
+            out.join(format!("{name}.alpha")),
+            pm.pixels().iter().map(|p| p.alpha()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+    }
     let tree = usvg::Tree::from_data(
         include_bytes!("../../src/gui/logo.svg"),
         &usvg::Options::default(),

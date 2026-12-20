@@ -24,19 +24,18 @@ async fn main() -> anyhow::Result<()> {
             #[cfg(feature = "webvpn")]
             "--login" => identity = Some(args.next().context("expected email or mobile")?),
             #[cfg(feature = "webvpn")]
-            "session-ui" | "login-ui" | "login-code-ui" | "wechat-ui" | "login" | "logout" => {
-                action = arg
-            }
+            "session-ui" | "login-ui" | "login-code-ui" | "wechat-ui" | "wecom-ui" | "login"
+            | "logout" => action = arg,
             #[cfg(feature = "webvpn")]
-            "--wechat" => action = "wechat".to_owned(),
+            "--wechat" | "--wecom" => action = arg[2..].to_owned(),
             "--exit-on-eof" => supervised = true,
             "--low-latency" => bail!("--low-latency was removed; start without it"),
             "--node" => explicit = Some(args.next().context("expected node")?),
-            "check" | "nodes" | "probe" => action = arg,
+            "check" | "nodes" | "probe" | "probe-ui" => action = arg,
             "-h" | "--help" => {
                 println!(
                     "szut-link [-c client.toml] [--node NAME] [check|nodes|probe]
-WebVPN feature: [login [--wechat]|logout] [--login EMAIL_OR_MOBILE]"
+WebVPN feature: [login [--wechat|--wecom]|logout] [--login EMAIL_OR_MOBILE]"
                 );
                 return Ok(());
             }
@@ -55,7 +54,15 @@ WebVPN feature: [login [--wechat]|logout] [--login EMAIL_OR_MOBILE]"
         "login-code-ui" => {
             return auth::desktop(&dir, szut_link::webvpn::CodeSource::Existing).await;
         }
-        "wechat-ui" | "wechat" => return auth::scan(&dir, action == "wechat-ui").await,
+        "wechat-ui" | "wechat" | "wecom-ui" | "wecom" => {
+            use szut_link::webvpn::scan::Provider;
+            let provider = if action.starts_with("wecom") {
+                Provider::WeCom
+            } else {
+                Provider::WeChat
+            };
+            return auth::scan(&dir, provider, action.ends_with("-ui")).await;
+        }
         "logout" => return auth::logout(&dir),
         "login" => {
             auth::Auth::open(&dir, identity, auth::Mode::Login, None).await?;
@@ -92,9 +99,13 @@ WebVPN feature: [login [--wechat]|logout] [--login EMAIL_OR_MOBILE]"
         return Ok(());
     }
     // Only the standalone CLI accepts a Cookie header. In supervised mode
-    // stdin is an EOF signal, never a data or authentication channel.
+    // stdin carries visibility and EOF only, never authentication data.
     #[cfg(feature = "webvpn")]
-    let header = if !supervised && node.via == client::Access::Webvpn && identity.is_none() {
+    let header = if !supervised
+        && action != "probe-ui"
+        && node.via == client::Access::Webvpn
+        && identity.is_none()
+    {
         auth::read_header()?
     } else {
         None
@@ -104,13 +115,20 @@ WebVPN feature: [login [--wechat]|logout] [--login EMAIL_OR_MOBILE]"
         !supervised || identity.is_none(),
         "--login requires a standalone terminal"
     );
-    if action == "probe" {
+    if matches!(action.as_str(), "probe" | "probe-ui") {
         let measure = async {
             #[cfg(feature = "webvpn")]
             let cookie = if node.via == client::Access::Webvpn {
-                auth::Auth::open(&dir, identity, auth::Mode::Auto, header)
-                    .await?
-                    .cookie()?
+                if action == "probe-ui" {
+                    // Renewal belongs to the GUI or tunnel. A short-lived probe
+                    // must not trigger a separate login or session refresh.
+                    let cached = fs::read_to_string(dir.join("webvpn.cookie"))?;
+                    szut_link::webvpn::Session::new(Some(&cached))?.cookie()?
+                } else {
+                    auth::Auth::open(&dir, identity, auth::Mode::Auto, header)
+                        .await?
+                        .cookie()?
+                }
             } else {
                 anyhow::ensure!(identity.is_none(), "--login requires via = 'webvpn'");
                 String::new()
@@ -130,13 +148,27 @@ WebVPN feature: [login [--wechat]|logout] [--login EMAIL_OR_MOBILE]"
         return Ok(());
     }
     // The GUI owns the write end. Even an unexpected GUI exit closes the pipe.
+    let mut cfg_run = client::Monitor::new(supervised);
+    let visibility = cfg_run.visibility();
     let supervisor = async {
         if !supervised {
             std::future::pending::<()>().await;
         }
         let (done, wait) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
-            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            use std::io::Read;
+            let mut input = std::io::stdin().lock();
+            let mut buf = [0u8; 64];
+            while let Ok(n) = input.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                for &byte in &buf[..n] {
+                    if matches!(byte, b'0' | b'1') {
+                        visibility.send_replace(byte == b'1');
+                    }
+                }
+            }
             let _ = done.send(());
         });
         let _ = wait.await;
@@ -171,7 +203,6 @@ WebVPN feature: [login [--wechat]|logout] [--login EMAIL_OR_MOBILE]"
     let auth = ();
     let cookie = current(&auth)?;
     logging::init("szut-link");
-    let mut cfg_run = client::Monitor::new(supervised);
     #[cfg(unix)]
     let mut term = signal(SignalKind::terminate())?;
     #[cfg(windows)]

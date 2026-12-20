@@ -9,6 +9,7 @@ fn worker(mode: Mode, messages: impl IntoIterator<Item = Msg>) -> Task {
         tx.send(message).unwrap();
     }
     Task {
+        flows: Default::default(),
         mode,
         input: None,
         rx,
@@ -44,7 +45,8 @@ via = "direct"
     )?;
     let ticket = dir.join("webvpn.cookie");
     fs::write(&ticket, "dummy")?;
-    let w = Desktop::new()?;
+    let w = login::desktop()?;
+    tray_menu::tests::exercise(&w);
     let mut app = App::with_config(&w, dir.clone(), config.clone())?;
     app.can_forward = false;
     app.visible = false;
@@ -90,13 +92,29 @@ via = "direct"
     app.refresh = Instant::now() - Duration::from_secs(6);
     app.renew_if_due(unexpected)?;
     app.line(&w, "2026-12-19T22:35:05.100+08:00 Connecting to fixture")?;
-    assert_eq!(w.get_current().latency, MEASURING);
+    assert_eq!(w.get_current().latency, UNMEASURED);
+    // The node badge is fed by a separate handshake, never by STATS.
+    app.probes[0].measured(Instant::now(), 5);
+    app.latency(&w, 0, 9);
     assert_eq!(w.get_link_state(), LinkState::Connecting);
     assert!(!w.get_connected());
     app.line(&w, "2026-12-19T22:35:05.300+08:00 Tunnel ready")?;
     assert!(w.get_connected());
-    app.line(&w, "STATS 42 84 9.1 0 42 84")?;
-    assert_eq!(app.logs.text().matches("转发已连接").count(), 1);
+    app.line(&w, "STATS 42 84 9.1 42 84")?;
+    assert_eq!(app.logs.text().matches("已连接fixture").count(), 1);
+    let flow_path = dir.join("gui.log");
+    let flows = &app.task.as_ref().unwrap().flows;
+    flows.receive(&flow_path,"2026-12-19 22:35:05  TCP 建立 192.0.2.10:22\t2026-12-19 22:35:06  UDP 连接失败 192.0.2.11:53");
+    flows.drain(&app.logs, &w);
+    assert!(
+        app.logs
+            .text()
+            .ends_with("22:35:05  TCP 建立 192.0.2.10:22\n22:35:06  UDP 连接失败 192.0.2.11:53")
+    );
+    assert!(
+        fs::read_to_string(flow_path)?
+            .contains("22:35:05  TCP 建立 192.0.2.10:22\n2026-12-19 22:35:06  UDP 连接失败")
+    );
     assert_eq!(w.get_current().latency, 9);
 
     // A manual stop must not erase the RTT or immediately start another probe.
@@ -118,16 +136,34 @@ via = "direct"
     assert_eq!(w.get_link_state(), LinkState::Connecting);
     assert_eq!(w.get_current().latency, 9);
     assert_eq!(app.probes[0].next, deadline);
-    app.line(&w, "STATS 42 84 6.4 0 42 84")?;
+    app.line(&w, "STATS 42 84 6.4 42 84")?;
+    app.visible = true;
+    w.set_login(false);
+    w.set_page(0);
+    app.sync_chart(&w);
+    assert!(app.chart_visible && app.monitor_active);
+    w.set_page(2);
+    app.action(&w, "page", 2)?;
+    assert!(!app.chart_visible && app.monitor_active);
+    app.line(&w, "STATS 50 100 6.4 50 100")?;
+    w.set_page(0);
+    app.action(&w, "page", 0)?;
+    assert!(app.chart_visible);
+    app.visible = false;
+    app.sync_chart(&w);
+    assert!(!app.chart_visible && !app.monitor_active);
     assert!(w.get_connected());
-    assert_eq!(w.get_current().latency, 6);
-    app.line(&w, "STATS 0 0 timeout 0 0 0")?;
-    assert_eq!(w.get_current().latency, TIMED_OUT);
+    app.line(&w, "STATS 0 10000000 1961 0 10000000 responding")?;
+    app.line(&w, "STATS 0 10000000 1961 0 10000000 responding")?;
+    assert_eq!(app.logs.text().matches("1961 ms").count(), 1);
+    assert_eq!(w.get_current().latency, 9);
+    app.line(&w, "STATS 0 0 timeout 0 0")?;
+    assert_eq!(w.get_current().latency, 9);
     assert!(!w.get_connected());
-    app.line(&w, "STATS 0 128 timeout 1 0 128 responding")?;
+    app.line(&w, "STATS 0 128 timeout 0 128 responding")?;
     assert!(w.get_connected());
     app.line(&w, "2026-12-19T22:35:05.600+08:00 No active routes")?;
-    app.line(&w, "STATS 0 0 4 0 0 0 responding")?;
+    app.line(&w, "STATS 0 0 4 0 0 responding")?;
     assert_eq!(w.get_link_state(), LinkState::NoRoutes);
     assert!(!app.smoke_ready(&w, false));
     app.line(&w, "2026-12-19T22:35:05.700+08:00 Active routes 1")?;
@@ -143,11 +179,11 @@ via = "direct"
     ] {
         app.line(&w, &format!("2026-12-19T22:35:06.100+08:00 {message}"))?;
     }
-    assert_eq!(w.get_current().latency, UNMEASURED);
+    assert_eq!(w.get_current().latency, 9);
     assert_eq!(w.get_link_state(), LinkState::Idle);
-    app.line(&w, "STATS 123 456 1 2 123 456 responding")?;
+    app.line(&w, "STATS 123 456 1 123 456 responding")?;
     assert!(!w.get_connected() && app.stats.since.is_none());
-    assert_eq!(w.get_current().latency, UNMEASURED);
+    assert_eq!(w.get_current().latency, 9);
     let logs = app.logs.text();
     assert!(logs.contains("无可用转发路由") && logs.contains("节点响应超时"));
     assert!(logs.contains("无法创建 Wintun") && logs.contains("第 1 次重试"));
@@ -210,13 +246,23 @@ via = "direct"
     app.action(&w, "tab", Method::Email as usize)?;
     assert!(w.get_answer() == "123456" && app.task.is_some());
     app.line(&w, "PROMPT CODE")?;
-    assert!(w.get_auth_busy());
-    app.requesting_code = true;
+    assert!(w.get_auth_busy() && w.get_answer() == "123456" && !w.get_can_submit());
+    app.done(&w, false)?;
+    assert!(!w.get_auth_busy() && w.get_answer().is_empty());
+    app.task = Some(worker(Mode::Login, []));
+    w.set_auth_busy(true);
+    w.set_code_state(CodeState::Sending);
     app.submit_login(&w, true)?;
     app.line(&w, "PROMPT CODE")?;
-    assert!(!w.get_auth_busy() && !app.requesting_code);
+    assert!(!w.get_auth_busy() && w.get_code_state() == CodeState::Sent);
+    assert!(!w.get_can_request());
+    w.set_code_state(CodeState::Sending);
+    app.line(&w, "PROMPT EXISTING")?;
+    assert_eq!(w.get_code_state(), CodeState::Resend);
+    w.set_answer("123456".into());
+    w.set_auth_busy(true);
     app.line(&w, "PROMPT PASSWORD")?;
-    assert!(w.get_secret());
+    assert!(w.get_secret() && w.get_answer().is_empty() && !w.get_auth_busy());
     w.set_activation_password("fixture".into());
 
     // Simulate readonly state with directories at the target paths. A switch
@@ -270,10 +316,57 @@ via = "direct"
     assert!(app.logs.text().contains("登录缓存无效"));
     logout_cases(&mut app, &w, &ticket)?;
 
-    app.task = Some(worker(Mode::Scan, [Msg::Done(false)]));
-    w.set_qr_pending(true);
+    switch_scan_cases(&mut app, &w)?;
+    let verify = dir.join("scan-reply");
+    // On Windows ChildStdin writes at offset zero. Append mode gives a
+    // temporary file the same sequential semantics as the real pipe.
+    let reply = fs::OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .open(&verify)?;
+    let (scan_tx, scan_rx) = mpsc::channel();
+    let mut scan = worker(Mode::Scan, []);
+    scan.rx = scan_rx;
+    scan.input = Some(std::os::windows::io::OwnedHandle::from(reply).into());
+    app.task = Some(scan);
+    w.set_scan_state(ScanState::Loading);
+    let image = format!("QR {}", smoke::qr_fixture());
+    scan_tx.send(Msg::Line(image.clone()))?;
     app.poll(&w)?;
-    assert!(!w.get_qr_pending() && w.get_qr().size().width == 0);
+    assert_eq!(w.get_scan_state(), ScanState::Ready);
+    assert_eq!(w.get_qr().size().width, 29);
+    scan_tx.send(Msg::Line("SCANNED".into()))?;
+    scan_tx.send(Msg::Line("SCANNED".into()))?;
+    scan_tx.send(Msg::Line(image.clone()))?;
+    app.poll(&w)?;
+    assert_eq!(w.get_scan_state(), ScanState::Scanned);
+    assert!(w.get_login() && !app.session && w.get_qr().size().width == 0);
+    for line in ["SCAN_WAITING", "SCANNED", "SCAN_VERIFYING"] {
+        scan_tx.send(Msg::Line(line.into()))?;
+    }
+    app.poll(&w)?;
+    assert_eq!(w.get_scan_state(), ScanState::Loading);
+    assert_eq!(fs::metadata(&verify)?.len(), 0);
+    scan_tx.send(Msg::Line(image.clone()))?;
+    for line in ["SCAN_VERIFYING", "SCANNED", "SCAN_WAITING", &image] {
+        scan_tx.send(Msg::Line(line.into()))?;
+    }
+    app.poll(&w)?;
+    assert_eq!(w.get_scan_state(), ScanState::Verifying);
+    app.line(&w, "SCAN_VERIFYING")?;
+    app.action(&w, "tab", 2)?;
+    app.action(&w, "provider", 1)?;
+    app.action(&w, "refresh-qr", 0)?;
+    assert_eq!(w.get_tab(), 0);
+    assert_eq!(w.get_scan_provider(), 0);
+    assert!(app.task.is_some() && app.retiring.is_empty());
+    assert!(w.get_login() && !app.session);
+    scan_tx.send(Msg::Done(false))?;
+    app.poll(&w)?;
+    assert_eq!(fs::read_to_string(&verify)?, "VERIFY\n");
+    fs::remove_file(verify)?;
+    assert_eq!(w.get_scan_state(), ScanState::Ended);
+    assert_eq!(w.get_qr().size().width, 0);
 
     // All registry operations are stubbed. Conflicting edits must prevent
     // registry writes and a failed registry operation must restore the config.
@@ -314,10 +407,64 @@ via = "direct"
     })?;
     assert!(app.exit);
     drop(app);
-    for file in [config, dir.join("gui.log"), dir.join("last-node")] {
+    for file in [
+        config,
+        dir.join("gui.log"),
+        dir.join("last-node"),
+        dir.join("login.dat"),
+    ] {
         fs::remove_file(file)?;
     }
     fs::remove_dir(dir)?;
+    Ok(())
+}
+
+fn switch_scan_cases(app: &mut App, w: &Desktop) -> Result<()> {
+    app.login_prefs.method = Method::Scan;
+    app.login_prefs.prefill(w);
+    assert_eq!(
+        login::scan_command(w.get_scan_provider() as usize),
+        Some("wechat-ui")
+    );
+    assert_eq!(login::scan_command(usize::MAX), None);
+
+    let (tx, rx) = mpsc::channel();
+    let (cancel, stopped) = mpsc::channel();
+    let mut scan = worker(Mode::Scan, []);
+    scan.rx = rx;
+    scan.cancel = cancel;
+    app.task = Some(scan);
+    w.set_scan_state(ScanState::Ready);
+    app.action(w, "provider", 1)?;
+    app.action(w, "provider", usize::MAX)?;
+    assert!(app.task.is_some() && app.retiring.is_empty());
+    app.action(w, "provider", 0)?;
+    assert!(stopped.try_recv().is_ok());
+    assert!(w.get_auth_switching() && app.task.is_none());
+    assert_eq!(
+        login::scan_command(w.get_scan_provider() as usize),
+        Some("wecom-ui")
+    );
+    tx.send(Msg::Line(format!("QR {}", smoke::qr_fixture())))?;
+    tx.send(Msg::Line("SCANNED".into()))?;
+    tx.send(Msg::Line("SCAN_VERIFYING".into()))?;
+    app.poll(w)?;
+    assert_eq!(w.get_scan_state(), ScanState::Loading);
+    assert_eq!(w.get_qr().size().width, 0);
+    app.action(w, "refresh-qr", 0)?;
+    assert_eq!(w.get_scan_provider(), 0);
+    app.action(w, "provider", 1)?;
+    app.action(w, "provider", 0)?;
+    assert!(app.task.is_none() && app.retiring.len() == 1);
+    app.action(w, "tab", 2)?;
+    w.set_account("test@example.invalid".into());
+    assert!(!w.get_can_request());
+    tx.send(Msg::Done(true))?;
+    app.poll(w)?;
+    assert!(!app.session && app.task.is_none() && app.retiring.is_empty());
+    assert!(w.get_login() && w.get_can_request());
+    app.login_prefs.method = Method::Scan;
+    app.login_prefs.prefill(w);
     Ok(())
 }
 

@@ -28,7 +28,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-slint::slint! { #[edition = "1.19"] export { Desktop, LinkState, LogEntry, LogTone, Peer } from "app.slint"; }
+slint::slint! { #[edition = "1.19"] export { ChartTick, CodeState, Desktop, LinkState, LogEntry, LogTone, Peer, ScanState } from "app.slint"; }
 
 // NodeRow only animates while an initial measurement is outstanding.
 const NO_DIRECT_PROBE: i32 = -5;
@@ -75,7 +75,7 @@ impl ProbeState {
             return false;
         }
         self.started = None;
-        // Tunnel statistics received during this probe are more authoritative.
+        // Ignore a superseded result within the current refresh period.
         if self.next.is_some_and(|due| now < due) {
             return false;
         }
@@ -114,7 +114,6 @@ struct App {
     cfg: Config,
     login_prefs: LoginPrefs,
     login_account: String,
-    requesting_code: bool,
     login_error: Option<&'static str>,
     index: usize,
     want: bool,
@@ -125,6 +124,7 @@ struct App {
     stopping: bool,
     disconnected: bool,
     active_routes: usize,
+    tunnel_delay: Option<i32>,
     background: Option<Task>,
     retiring: Vec<mpsc::Receiver<Msg>>,
     signing_out: Option<SignOut>,
@@ -145,6 +145,8 @@ struct App {
     rx: mpsc::Receiver<Event>,
     tray: Option<platform::Tray>,
     visible: bool,
+    monitor_active: bool,
+    chart_visible: bool,
     exit: bool,
 }
 impl App {
@@ -225,7 +227,6 @@ impl App {
             flags,
             login_prefs: LoginPrefs::load(&state).unwrap_or_default(),
             login_account: String::new(),
-            requesting_code: false,
             login_error: None,
             session_log: SessionLog(state.join("gui.log")),
             state,
@@ -233,6 +234,7 @@ impl App {
             stopping: false,
             disconnected: false,
             active_routes: 0,
+            tunnel_delay: None,
             background: None,
             retiring: Vec::new(),
             signing_out: None,
@@ -252,6 +254,8 @@ impl App {
             rx,
             tray: None,
             visible: true,
+            monitor_active: false,
+            chart_visible: false,
             exit: false,
         };
         app.log(w, "客户端已启动");
@@ -265,13 +269,17 @@ impl App {
         app.stats.draw(w);
         Ok(app)
     }
-    fn log(&mut self, _w: &Desktop, s: &str) {
+    fn log(&mut self, w: &Desktop, s: &str) {
+        let single_line = s.replace(['\r', '\n', '\t'], " ");
+        let s = single_line.trim();
         let now = chrono::Local::now();
         let stamp = now.format("%H:%M:%S").to_string();
         if let Err(e) = self.session_log.append(&now, s) {
             self.logs.push(&stamp, &format!("写入日志失败：{e}"));
         }
         self.logs.push(&stamp, s);
+        // Once the buffer is full an append no longer changes its length.
+        w.set_log_revision(w.get_log_revision().wrapping_add(1));
     }
     fn vpn(&self) -> bool {
         self.cfg
@@ -284,18 +292,44 @@ impl App {
         self.disconnected = false;
         self.active_routes = 0;
         w.set_link_state(LinkState::Connecting);
-        // Keep a usable sample on a manual toggle. The first tunnel report
-        // will replace it with the RTT of this connection's own handshake.
-        if self.peers[self.index].latency < 0 {
-            self.latency(w, self.index, MEASURING);
-        }
+        self.tunnel_delay = None;
+        self.log(w, &format!("正在连接{}", self.peers[self.index].label));
     }
     fn connected(&mut self, w: &Desktop) {
         if !w.get_connected() {
             w.set_link_state(LinkState::Connected);
             w.set_status("已连接".into());
-            self.log(w, "转发已连接");
+            self.log(w, &format!("已连接{}", self.peers[self.index].label));
         }
+    }
+    fn tunnel_sample(&mut self, w: &Desktop, value: &str) {
+        let ms = match value {
+            "timeout" => TIMED_OUT,
+            s => match s.parse::<f64>() {
+                Ok(v) if v.is_finite() && v >= 0. => v.round() as i32,
+                _ => return,
+            },
+        };
+        // Hysteresis keeps normal jitter near the warning threshold quiet.
+        let old = self.tunnel_delay;
+        let state = if ms == TIMED_OUT {
+            TIMED_OUT
+        } else if ms >= 200 || (old == Some(1) && ms >= 150) {
+            1
+        } else {
+            0
+        };
+        if old == Some(state) {
+            return;
+        }
+        self.tunnel_delay = Some(state);
+        let msg = match state {
+            TIMED_OUT => "隧道探测超时".to_owned(),
+            1 => format!("隧道延迟偏高（{ms} ms）"),
+            _ if old.is_some() => "隧道延迟已恢复".to_owned(),
+            _ => return,
+        };
+        self.log(w, &msg);
     }
     fn failed(&mut self, w: &Desktop) {
         // A failure is not a user preference. Leave last-enabled untouched.
@@ -329,7 +363,7 @@ impl App {
         if self.vpn() && !self.session {
             if !self.ignore_ticket && self.state.join("webvpn.cookie").is_file() {
                 w.set_status("验证登录态".into());
-                self.launch(Mode::Refresh)?;
+                self.launch_refresh()?;
                 if w.get_enabled_now() {
                     w.set_link_state(LinkState::Connecting);
                 }
@@ -347,8 +381,6 @@ impl App {
         }
         if self.want {
             self.cfg.check_current()?;
-            self.probe_pool.cancel(|i| i == self.index);
-            self.probes[self.index].started = None;
             w.set_status("连接中".into());
             let mut cmd = cli()?;
             cmd.arg("-c")
@@ -356,8 +388,10 @@ impl App {
                 .arg("--node")
                 .arg(&self.cfg.settings.nodes[self.index].name)
                 .arg("--exit-on-eof");
-            self.task = Some(Task::start(cmd, Mode::Tunnel)?);
-            self.connecting(w);
+            self.task = Some(Task::tunnel(cmd, self.session_log.0.clone())?);
+            self.set_monitor_visibility();
+            w.set_link_state(LinkState::Connecting);
+            self.probe(w, false);
         } else {
             w.set_status("转发已关闭".into());
             if self.probes[self.index].started.is_some()
@@ -388,13 +422,16 @@ impl App {
     }
     fn show_method(&mut self, w: &Desktop) -> Result<()> {
         self.login_account.clear();
-        self.requesting_code = false;
         self.login_error = None;
         self.login_prefs.prefill(w);
-        w.set_qr_pending(false);
+        // Changing tabs/providers can retire a CLI still writing its result.
+        // Render the new selection now, but don't start another writer yet.
+        w.set_auth_switching(!self.retiring.is_empty());
         if self.login_prefs.method == Method::Scan {
-            self.launch(Mode::Scan)?;
-            w.set_qr_pending(true);
+            w.set_scan_state(ScanState::Loading);
+            if !w.get_auth_switching() {
+                self.launch_scan(w)?;
+            }
         }
         Ok(())
     }
@@ -406,13 +443,17 @@ impl App {
             self.log(w, "无法保存登录偏好");
         }
     }
-    fn launch(&mut self, mode: Mode) -> Result<()> {
+    fn launch_scan(&mut self, w: &Desktop) -> Result<()> {
+        let action = login::scan_command(w.get_scan_provider() as usize).context("未知扫码方式")?;
+        self.launch(Mode::Scan, action)
+            .inspect_err(|_| w.set_scan_state(ScanState::Ended))
+    }
+    fn launch_refresh(&mut self) -> Result<()> {
+        self.launch(Mode::Refresh, "session-ui")
+    }
+    fn launch(&mut self, mode: Mode, action: &str) -> Result<()> {
         let mut cmd = cli()?;
-        cmd.arg(match mode {
-            Mode::Scan => "wechat-ui",
-            Mode::Refresh => "session-ui",
-            _ => unreachable!(),
-        });
+        cmd.arg(action);
         self.task = Some(Task::start(cmd, mode)?);
         Ok(())
     }
@@ -426,13 +467,12 @@ impl App {
         let mut task = Task::start(cmd, Mode::Login)?;
         task.send(account)?;
         self.login_account = account.to_owned();
-        self.requesting_code = request;
         self.task = Some(task);
         Ok(())
     }
 
     fn submit_login(&mut self, w: &Desktop, request: bool) -> Result<()> {
-        if !w.get_login() || w.get_tab() == 0 || w.get_auth_busy() || (request && w.get_secret()) {
+        if (request && !w.get_can_request()) || (!request && !w.get_can_submit()) {
             return Ok(());
         }
         let value = w.get_account();
@@ -464,11 +504,13 @@ impl App {
             if request || !same {
                 self.begin_code(account, request)?;
             }
-            w.set_answer("".into());
             if request {
+                w.set_answer("".into());
+                w.set_code_state(CodeState::Sending);
                 w.set_auth_busy(true);
                 return Ok(());
             }
+            // Keep the read-only code until the result or activation prompt.
             self.task
                 .as_mut()
                 .context("登录已结束")?
@@ -520,9 +562,6 @@ impl App {
                 continue;
             }
             let selected = i == self.index;
-            if selected && self.task.as_ref().is_some_and(|t| t.mode == Mode::Tunnel) {
-                continue;
-            }
             let started = Instant::now();
             if !self.probes[i].begin(selected, opening, started) {
                 continue;
@@ -564,15 +603,11 @@ impl App {
             }
         }
         for (i, started, ms) in self.probe_pool.poll(&self.cfg) {
-            let selected_busy = i == self.index
-                && ((self.vpn() && !self.session)
-                    || self.task.as_ref().is_some_and(|t| t.mode == Mode::Tunnel));
             if self.probes[i].finish(
                 started,
                 Instant::now(),
                 self.cfg.settings.probe_interval_secs,
             ) && (!w.get_login() || self.cfg.settings.nodes[i].via == config::Access::Direct)
-                && !selected_busy
             {
                 self.latency(w, i, ms);
             }
@@ -661,6 +696,7 @@ impl App {
             return Ok(());
         }
         match a {
+            "page" => self.sync_chart(w),
             "min" => w.window().set_minimized(true),
             "close" => self.hide(w),
             "power" if !self.exit && !w.get_login() && !self.cfg.settings.nodes.is_empty() => {
@@ -669,6 +705,13 @@ impl App {
             "expand" => self.probe(w, true),
             "node" if !self.exit && i < self.peers.len() => {
                 if self.index != i {
+                    self.log(
+                        w,
+                        &format!(
+                            "切换节点 {} → {}",
+                            self.peers[self.index].label, self.peers[i].label
+                        ),
+                    );
                     self.tried_refresh = false;
                     self.index = i;
                     if self.cfg.remember(i).is_err() {
@@ -687,7 +730,6 @@ impl App {
                         }
                         self.remember_login(w, self.login_prefs.method);
                         self.login_account.clear();
-                        self.requesting_code = false;
                         self.login_prefs.prefill(w);
                         w.set_login(false);
                     }
@@ -702,7 +744,9 @@ impl App {
                 )?;
                 w.set_theme(i as i32);
                 w.invoke_apply_theme(i == 1 || i == 2 && platform::dark());
-                self.stats.draw(w);
+                if self.chart_visible {
+                    self.stats.draw(w);
+                }
             }
             "flag" => self.flag(w, i)?,
             "open-log" => {
@@ -711,6 +755,7 @@ impl App {
                     .spawn()?;
             }
             "copy" => {
+                w.set_copied(false);
                 let mut child = Command::new("clip.exe")
                     .creation_flags(0x08000000)
                     .stdin(Stdio::piped())
@@ -723,18 +768,33 @@ impl App {
                     .collect::<Vec<_>>();
                 child.stdin.take().unwrap().write_all(&bytes)?;
                 ensure!(child.wait()?.success(), "复制失败");
+                w.set_copied(true);
             }
             "logout" => {
                 self.remember_login(w, self.login_prefs.method);
                 w.set_page(0);
                 self.sign_out(w, SignOut::Manual)?;
             }
-            "tab" if w.get_login() && w.get_tab() == i as i32 => {}
-            "tab" | "refresh-qr" if w.get_login() => {
+            "tab" | "provider" | "refresh-qr"
+                if w.get_login() && w.get_scan_state() != ScanState::Verifying =>
+            {
+                let next = match a {
+                    "tab" if w.get_tab() != i as i32 => Method::from_tab(i)?,
+                    "provider"
+                        if w.get_tab() == 0
+                            && w.get_scan_provider() != i as i32
+                            && login::scan_command(i).is_some() =>
+                    {
+                        w.set_scan_provider(i as i32);
+                        Method::Scan
+                    }
+                    "refresh-qr" if w.get_tab() == 0 => Method::Scan,
+                    _ => return Ok(()),
+                };
                 if let Some(t) = self.task.take() {
                     self.retire(t);
                 }
-                self.remember_login(w, Method::from_tab(i)?);
+                self.remember_login(w, next);
                 self.show_method(w)?;
             }
             "code" | "submit" => self.submit_login(w, a == "code")?,
@@ -745,13 +805,41 @@ impl App {
     fn show(&mut self, w: &Desktop) {
         self.visible = true;
         platform::show(w);
-        self.stats.draw(w)
+        self.sync_chart(w);
+    }
+    fn set_monitor_visibility(&mut self) {
+        if let Some(task) = &mut self.task
+            && task.mode == Mode::Tunnel
+            && !self.stopping
+            && task.input.is_some()
+        {
+            // A closed pipe will also deliver the worker's exit event.
+            let _ = task.send(if self.monitor_active { "1" } else { "0" });
+        }
+    }
+    fn sync_chart(&mut self, w: &Desktop) {
+        // Preserve one-second history across tabs without drawing off-screen.
+        let active = self.visible && !w.window().is_minimized() && !w.get_login();
+        if self.monitor_active != active {
+            self.monitor_active = active;
+            self.set_monitor_visibility();
+        }
+        let visible = active && w.get_page() == 0;
+        if self.chart_visible != visible {
+            self.chart_visible = visible;
+            if visible {
+                self.stats.draw(w);
+            } else {
+                self.stats.pause();
+            }
+        }
     }
     fn hide(&mut self, w: &Desktop) {
         w.invoke_close_nodes();
         self.remember_login(w, self.login_prefs.method);
         if self.flags[1] && self.tray.as_mut().is_some_and(|t| t.update(true, w)) {
             self.visible = false;
+            self.sync_chart(w);
             platform::hide();
         } else {
             self.quit(w)
@@ -790,31 +878,73 @@ impl App {
             let v = rest.split_whitespace().collect::<Vec<_>>();
             self.tried_refresh = false;
             self.stats.add(&v);
-            self.stats.rates(w);
-            if v.get(2) == Some(&"timeout") {
-                self.latency(w, self.index, TIMED_OUT);
-            } else if let Some(Ok(ms)) = v.get(2).map(|s| s.parse::<f64>()) {
-                self.probes[self.index]
-                    .measured(Instant::now(), self.cfg.settings.probe_interval_secs);
-                self.latency(w, self.index, ms.round() as i32);
+            if self.chart_visible {
+                self.stats.refresh(w);
+            } else {
+                self.stats.rates(w);
+            }
+            // The busy stream measures forwarding health, never the node badge.
+            if let Some(ms) = v.get(2) {
+                self.tunnel_sample(w, ms);
             }
             // A failed RTT measurement alone does not imply a stalled node.
             if w.get_link_state() != LinkState::NoRoutes {
-                if v.get(2) == Some(&"timeout") && v.get(6) != Some(&"responding") {
+                if v.get(2) == Some(&"timeout") && v.get(5) != Some(&"responding") {
                     w.set_link_state(LinkState::Connecting);
                     w.set_status("正在确认节点响应".into());
                 } else {
                     self.connected(w);
                 }
             }
-        } else if let Some(q) = s.strip_prefix("QR ") {
-            w.set_qr(stats::qr(q)?);
-            w.set_qr_pending(false);
-        } else if s == "PROMPT CODE" && self.requesting_code && w.get_login() {
+        } else if w.get_login() && self.task.as_ref().is_some_and(|t| t.mode == Mode::Scan) {
+            let active = w.get_scan_state();
+            if let Some(q) = s.strip_prefix("QR ") {
+                if active == ScanState::Loading {
+                    w.set_qr(stats::qr(q)?);
+                    w.set_scan_state(ScanState::Ready);
+                }
+            } else if let Some(state) = match (active, s) {
+                (ScanState::Ready, "SCANNED") => Some(ScanState::Scanned),
+                // A fast confirmation can skip the intermediate scanned state.
+                // Stale events after expiry must not approve a new challenge.
+                (ScanState::Ready | ScanState::Scanned, "SCAN_VERIFYING") => {
+                    self.task.as_mut().context("扫码已结束")?.send("VERIFY")?;
+                    Some(ScanState::Verifying)
+                }
+                (ScanState::Ready | ScanState::Scanned, "SCAN_WAITING") => Some(ScanState::Loading),
+                _ => None,
+            } {
+                w.set_qr(Default::default());
+                w.set_scan_state(state);
+            } else if s.starts_with("Error:") {
+                self.login_error = Some(if s.contains("企业微信登录已取消") {
+                    "企业微信登录已取消"
+                } else if s.contains("微信登录已取消") {
+                    "微信登录已取消"
+                } else {
+                    "扫码登录未完成，请刷新重试"
+                });
+            }
+        } else if matches!(s, "PROMPT CODE" | "PROMPT EXISTING")
+            && w.get_code_state() == CodeState::Sending
+            && w.get_login()
+        {
             // login-code-ui also prompts, but the code is already queued there.
-            self.requesting_code = false;
+            let existing = s == "PROMPT EXISTING";
+            w.set_code_state(if existing {
+                CodeState::Resend
+            } else {
+                CodeState::Sent
+            });
             w.set_auth_busy(false);
-            self.log(w, "请输入收到的验证码");
+            self.log(
+                w,
+                if existing {
+                    "上次的验证码仍有效，请直接输入"
+                } else {
+                    "请输入收到的验证码"
+                },
+            );
         } else if s == "PROMPT PASSWORD"
             && w.get_login()
             && self.task.as_ref().is_some_and(|t| t.mode == Mode::Login)
@@ -838,14 +968,13 @@ impl App {
                 self.active_routes = 0;
                 w.set_link_state(LinkState::NoRoutes);
                 w.set_status("无可用转发路由".into());
-                self.log(w, "警告：无可用转发路由，请检查路由配置和本机网络");
+                self.log(w, "警告：无可用转发路由");
                 return Ok(());
             }
             if let Some(n) = message.strip_prefix("Active routes ")
                 && let Ok(count) = n.parse::<usize>()
             {
                 self.active_routes = count;
-                self.log(w, &format!("已生效 {count} 条转发路由"));
                 if w.get_link_state() == LinkState::NoRoutes {
                     self.connected(w);
                 }
@@ -871,7 +1000,7 @@ impl App {
                 && let Some(seconds) = seconds.strip_suffix('s')
                 && let Ok(delay) = seconds.parse::<f64>()
             {
-                self.log(w, &format!("第 {attempt} 次重试将在 {delay:.1} 秒后进行"));
+                self.log(w, &format!("{delay:.1} 秒后第 {attempt} 次重试"));
                 return Ok(());
             }
             let Some(s) = message.strip_prefix("Disconnected: ") else {
@@ -880,10 +1009,12 @@ impl App {
             self.disconnected = true;
             self.active_routes = 0;
             w.set_link_state(LinkState::Idle);
-            self.probes[self.index] = ProbeState::default();
             self.stats.disconnected();
-            self.stats.rates(w);
-            self.latency(w, self.index, UNMEASURED);
+            if self.chart_visible {
+                self.stats.refresh(w);
+            } else {
+                self.stats.rates(w);
+            }
             w.set_status("重新连接中".into());
             let reason = if s.contains("create Wintun adapter") {
                 "无法创建 Wintun 网卡，请检查管理员权限及驱动"
@@ -892,9 +1023,17 @@ impl App {
             } else if s.contains("WebVPN handshake") {
                 "WebVPN 握手失败，请检查登录状态"
             } else if s.contains("node unresponsive") {
-                "节点响应超时，正在重试"
+                "节点响应超时"
+            } else if s.contains("Pong timeout") {
+                "WebSocket 心跳超时"
+            } else if s.contains("10061") || s.contains("refused") {
+                "连接被拒绝"
+            } else if s.contains("10054") || s.contains("reset by peer") {
+                "连接中断（远端重置）"
+            } else if s.contains("timeout") || s.contains("timed out") {
+                "连接超时"
             } else {
-                "连接中断，正在重试"
+                "连接中断"
             };
             self.log(w, reason);
         } else if s.starts_with("Error:") {
@@ -910,7 +1049,7 @@ impl App {
                 } else if s.contains("password update") {
                     "凭证激活失败，请检查密码或登录学校认证页面"
                 } else if s.contains("WebVPN login failed") {
-                    "登录失败，请检查账号和验证码是否有效"
+                    "登录失败（请检查账号和验证码）"
                 } else if s.contains("expected email or mobile") {
                     "手机号或邮箱格式错误"
                 } else {
@@ -924,6 +1063,7 @@ impl App {
     }
     fn done(&mut self, w: &Desktop, ok: bool) -> Result<()> {
         let t = self.task.take().unwrap();
+        t.flows.drain(&self.logs, w);
         if self.exit {
             self.stopping = false;
             return Ok(());
@@ -935,16 +1075,14 @@ impl App {
                 self.stats.disconnected();
                 self.stats.rates(w);
                 w.set_link_state(LinkState::Idle);
-                // Manual stops retain the latest reading and its existing
-                // refresh deadline. Only a failed connection invalidates it.
-                if !self.stopping {
-                    self.probes[self.index] = ProbeState::default();
-                    self.latency(w, self.index, UNMEASURED);
-                }
                 w.set_status("已断开".into());
-                self.log(w, "转发已断开");
-                if self.visible {
-                    self.stats.draw(w)
+                if self.stopping || ok {
+                    self.log(w, "转发已断开");
+                } else {
+                    self.log(w, "转发进程异常退出");
+                }
+                if self.chart_visible {
+                    self.stats.refresh(w)
                 }
                 if self.stopping {
                     self.stopping = false;
@@ -952,7 +1090,7 @@ impl App {
                 } else if !ok && self.vpn() && !self.tried_refresh {
                     self.tried_refresh = true;
                     self.session = false;
-                    if let Err(err) = self.launch(Mode::Refresh) {
+                    if let Err(err) = self.launch_refresh() {
                         self.failed(w);
                         return Err(err);
                     }
@@ -988,13 +1126,7 @@ impl App {
             }
             Mode::Login | Mode::Scan => {
                 self.login_account.clear();
-                self.requesting_code = false;
-                w.set_auth_busy(false);
-                w.set_secret(false);
-                w.set_activation_password("".into());
-                w.set_answer("".into());
-                w.set_qr(Default::default());
-                w.set_qr_pending(false);
+                login::reset_challenge(w);
                 if ok {
                     self.session = true;
                     self.ignore_ticket = false;
@@ -1058,6 +1190,17 @@ impl App {
         if !self.retiring.is_empty() || self.stopping {
             return Ok(());
         }
+        if w.get_auth_switching() {
+            w.set_auth_switching(false);
+            if !self.exit
+                && self.signing_out.is_none()
+                && self.task.is_none()
+                && w.get_login()
+                && self.login_prefs.method == Method::Scan
+            {
+                self.launch_scan(w)?;
+            }
+        }
         if let Some(reason) = self.signing_out.take() {
             // A CLI may have rotated the ticket just before acknowledging
             // shutdown. Only remove it once every writer has stopped.
@@ -1090,6 +1233,7 @@ impl App {
     }
 
     fn poll(&mut self, w: &Desktop) -> Result<()> {
+        self.sync_chart(w);
         match platform::ACTION.swap(0, std::sync::atomic::Ordering::AcqRel) {
             1 => {
                 w.set_page(0);
@@ -1105,8 +1249,8 @@ impl App {
                 }
             }
             i @ 4..=5 => {
+                w.set_page(i as i32 - 3);
                 self.show(w);
-                w.set_page(i as i32 - 3)
             }
             6 => self.quit(w),
             8 => {
@@ -1149,6 +1293,11 @@ impl App {
                     break;
                 }
             }
+        }
+        if let Some(t) = &self.task
+            && t.mode == Mode::Tunnel
+        {
+            t.flows.drain(&self.logs, w);
         }
         while let Some(Ok(msg)) = self.background.as_ref().map(|t| t.rx.try_recv()) {
             match msg {
@@ -1196,13 +1345,12 @@ impl App {
             if theme_changed {
                 w.invoke_apply_theme(dark);
             }
-            if theme_changed
-                || self.visible
-                    && !w.window().is_minimized()
-                    && w.get_page() == 0
-                    && self.stats.moving()
-            {
-                self.stats.draw(w)
+            if self.chart_visible {
+                if theme_changed {
+                    self.stats.draw(w)
+                } else if self.stats.since.is_none() && self.stats.moving() {
+                    self.stats.refresh(w)
+                }
             }
             if let Some(t) = self.tray.as_mut() {
                 t.update(self.flags[1], w);
@@ -1237,6 +1385,7 @@ impl App {
         // Otherwise renew cached credentials independently of forwarding.
         if self.exit
             || self.stopping
+            || !self.retiring.is_empty()
             || self.ignore_ticket
             || self.signing_out.is_some()
             || self.background.is_some()
@@ -1263,7 +1412,8 @@ pub fn run() -> Result<()> {
     if !smoke && (elevation::relaunch() || !platform::first(handoff)) {
         return Ok(());
     }
-    let w = Desktop::new()?;
+    let w = login::desktop()?;
+    platform::enable_drag(&w);
     if smoke && !tun {
         return smoke::offline(w);
     }
@@ -1411,7 +1561,7 @@ mod probe_tests {
     }
 
     #[test]
-    fn other_nodes_only_probe_on_open_and_tunnel_stats_win_after_switch() {
+    fn other_nodes_only_probe_on_open_and_ignore_superseded_results() {
         let mut state = ProbeState::default();
         let now = Instant::now();
         assert!(!state.begin(false, false, now));
