@@ -75,6 +75,7 @@ struct App {
     updates: mpsc::Receiver<String>,
     tray: Option<platform::Tray>,
     visible: bool,
+    checking_on_start: bool,
     monitor_active: bool,
     chart_visible: bool,
     exit: bool,
@@ -175,6 +176,7 @@ impl App {
             updates,
             tray: None,
             visible: true,
+            checking_on_start: false,
             monitor_active: false,
             chart_visible: false,
             exit: false,
@@ -259,6 +261,10 @@ impl App {
         w.set_link_state(LinkState::Idle);
         w.set_status("连接失败".into());
     }
+    fn prepare_window(&mut self, autostart: bool) {
+        self.visible = !autostart || !self.flags[1] || self.peers.is_empty();
+        self.checking_on_start = !self.visible && self.vpn();
+    }
     fn start(&mut self, w: &Desktop) -> Result<()> {
         let result = self.try_start(w);
         if result.is_err() && self.task.is_none() {
@@ -293,6 +299,7 @@ impl App {
             }
             return Ok(());
         }
+        self.checking_on_start = false;
         w.set_login(false);
         if self.want && !self.can_forward {
             // Keep last-enabled for the next elevated start. No tunnel owns the
@@ -339,6 +346,9 @@ impl App {
         w.set_login(true);
         w.set_status("等待登录".into());
         w.set_page(0);
+        if self.checking_on_start {
+            self.show(w);
+        }
         self.show_method(w)
     }
     fn show_method(&mut self, w: &Desktop) -> Result<()> {
@@ -645,6 +655,7 @@ impl App {
         Ok(())
     }
     fn show(&mut self, w: &Desktop) {
+        self.checking_on_start = false;
         self.visible = true;
         platform::show(w);
         self.sync_chart(w);
@@ -1284,13 +1295,21 @@ pub fn run() -> Result<()> {
     if !smoke && !handoff && updater::start(&app) {
         return Ok(());
     }
-    w.show()?;
+    // The native tray can attach to a hidden window. Never flash the home
+    // page while the cached session is being checked.
+    app.prepare_window(!smoke && env::args_os().any(|arg| arg == "--autostart"));
+    if app.visible {
+        w.show()?;
+    }
     if !smoke {
         updater::confirm_startup();
     }
 
     if let Err(e) = app.start(&w) {
         app.log(&w, &e.to_string());
+        if !app.visible {
+            app.show(&w);
+        }
     }
 
     let app = Rc::new(RefCell::new(app));
@@ -1325,7 +1344,7 @@ pub fn run() -> Result<()> {
             passed,
         )
     };
-    let tray_warned = std::cell::Cell::new(false);
+    let tray_pending = std::cell::Cell::new(!smoke);
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(180),
@@ -1334,19 +1353,29 @@ pub fn run() -> Result<()> {
                 let Ok(mut a) = a.try_borrow_mut() else {
                     return;
                 };
-                if !smoke && a.tray.is_none() && started.elapsed().as_secs() < 3 {
-                    if let Ok(mut t) = platform::Tray::new(&w) {
-                        t.update(a.flags[1], &w);
-                        a.tray = Some(t);
-                        if env::args().any(|a| a == "--autostart") && a.flags[1] {
-                            a.hide(&w);
+                if tray_pending.get() && !a.exit {
+                    if a.tray.is_none() {
+                        a.tray = platform::Tray::new(&w).ok();
+                    }
+                    let enabled = a.flags[1];
+                    if a.tray
+                        .as_mut()
+                        .is_some_and(|t| !enabled || t.update(true, &w))
+                    {
+                        tray_pending.set(false);
+                    } else if started.elapsed() >= Duration::from_secs(3) {
+                        tray_pending.set(false);
+                        a.log(&w, "托盘不可用，关闭窗口将退出");
+                        if !a.visible {
+                            a.show(&w);
                         }
-                    } else if started.elapsed().as_millis() > 2600 && !tray_warned.replace(true) {
-                        a.log(&w, "托盘不可用，关闭窗口将退出")
                     }
                 }
                 if let Err(e) = a.poll(&w) {
                     a.log(&w, &e.to_string());
+                    if a.checking_on_start && !a.exit {
+                        a.show(&w);
+                    }
                 }
                 #[cfg(feature = "gui-smoke")]
                 if smoke && !a.exit {
@@ -1359,7 +1388,7 @@ pub fn run() -> Result<()> {
             }
         },
     );
-    slint::run_event_loop()?;
+    slint::run_event_loop_until_quit()?;
     #[cfg(feature = "gui-smoke")]
     if smoke {
         ensure!(

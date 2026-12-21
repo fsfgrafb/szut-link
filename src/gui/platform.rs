@@ -265,6 +265,11 @@ impl Tray {
             ..Default::default()
         };
         unsafe {
+            // Slint applies its title on first show. A tray-only launch must
+            // already be discoverable by a second instance before then.
+            if !w.window().is_visible() {
+                SetWindowTextW(hwnd, windows_sys::w!("SZUT Link"));
+            }
             let created = RegisterWindowMessageW(windows_sys::w!("TaskbarCreated"));
             if created != 0 {
                 TASKBAR_CREATED.store(created, Ordering::Release);
@@ -362,8 +367,25 @@ impl Drop for Tray {
         self.remove()
     }
 }
+#[cfg(feature = "gui-smoke")]
+pub(super) fn check_hidden_tray(w: &Desktop) -> Result<()> {
+    let mut tray = Tray::new(w)?;
+    let hwnd = tray.data.hWnd;
+    let mut title = [0u16; 32];
+    let len = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
+    ensure!(String::from_utf16_lossy(&title[..len as usize]) == "SZUT Link");
+    ensure!(tray.update(true, w), "tray registration failed");
+    ensure!(
+        unsafe { IsWindowVisible(hwnd) } == 0,
+        "unexpected visible window"
+    );
+    Ok(())
+}
 pub fn show(w: &Desktop) {
-    let _ = w.show();
+    if !w.window().is_visible() {
+        let _ = w.show();
+        return;
+    }
     w.window().set_minimized(false);
     unsafe {
         let h = FindWindowW(null_mut(), wide("SZUT Link").as_ptr());

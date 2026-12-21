@@ -12,6 +12,18 @@ pub(super) fn qr_fixture() -> String {
 
 #[cfg(feature = "gui-smoke")]
 pub(super) fn offline(w: Desktop) -> Result<()> {
+    if env::args_os().any(|arg| arg == "--autostart") {
+        // Exercise the actual Windows event loop without a login or adapter.
+        let result = Rc::new(RefCell::new(None));
+        let check = result.clone();
+        let window = w.clone_strong();
+        slint::Timer::single_shot(Duration::from_millis(300), move || {
+            *check.borrow_mut() = Some(platform::check_hidden_tray(&window));
+            let _ = slint::quit_event_loop();
+        });
+        slint::run_event_loop_until_quit()?;
+        return result.take().context("autostart timer did not run")?;
+    }
     let preview_dir = env::var_os("SZUT_SMOKE_PREVIEW").map(PathBuf::from);
     let save = |name: &str, pixels: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| -> Result<()> {
         if let Some(dir) = &preview_dir {

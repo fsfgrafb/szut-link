@@ -49,9 +49,17 @@ via = "direct"
     tray_menu::tests::exercise(&w);
     let mut app = App::with_config(&w, dir.clone(), config.clone())?;
     app.can_forward = false;
-    app.visible = false;
+    app.flags[1] = false;
+    app.prepare_window(true);
+    assert!(app.visible && !app.checking_on_start);
+    app.flags[1] = true;
+    app.prepare_window(false);
+    assert!(app.visible && !app.checking_on_start);
+    app.prepare_window(true);
+    assert!(!app.visible && app.checking_on_start);
     app.task = Some(renewed());
     app.poll(&w)?;
+    assert!(!app.visible && !app.checking_on_start);
     assert!(app.session && !w.get_enabled_now() && !w.get_connected());
     assert!(app.task.is_none() && app.background.is_none());
     assert!(app.probes.iter().all(|p| p.started.is_none()));
@@ -326,21 +334,37 @@ via = "direct"
 
     // A transient failure at startup must not wait ten minutes for a retry.
     w.set_login(false);
+    app.prepare_window(true);
     fs::write(&ticket, "fixture")?;
     for delay in [2, 4, 8, 16, 30, 30] {
         app.task = Some(worker(Mode::Refresh, [Msg::Done(false)]));
         app.poll(&w)?;
         assert_eq!(app.refresh_interval(), delay);
+        assert!(!app.visible && app.checking_on_start);
         assert!(ticket.exists() && !w.get_login());
     }
     app.refresh = Instant::now() - Duration::from_secs(31);
     app.renew_if_due(|| Ok(renewed()))?;
     app.poll(&w)?;
     assert!(app.session && !w.get_login());
+    assert!(!app.visible && !app.checking_on_start);
     assert_eq!(app.refresh_interval(), 600);
-    app.task = Some(worker(Mode::Refresh, [Msg::Line("INVALID".into())]));
-    app.poll(&w)?;
-    assert!(!app.session && w.get_login() && !ticket.exists());
+    for reply in ["EXPIRED", "INVALID", ""] {
+        app.session = false;
+        w.set_login(false);
+        app.prepare_window(true);
+        if reply.is_empty() {
+            assert!(!ticket.exists());
+            app.start(&w)?;
+        } else {
+            fs::write(&ticket, "fixture")?;
+            app.task = Some(worker(Mode::Refresh, [Msg::Line(reply.into())]));
+            app.poll(&w)?;
+        }
+        assert!(app.visible && w.window().is_visible() && !app.checking_on_start);
+        assert!(!app.session && w.get_login() && !ticket.exists());
+        w.hide()?;
+    }
     assert!(app.logs.text().contains("登录缓存无效"));
     logout_cases(&mut app, &w, &ticket)?;
 
