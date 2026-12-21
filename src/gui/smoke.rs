@@ -193,7 +193,7 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     if preview_dir.is_some() {
         let preview = RecentLogs::bind(&w);
         for (time, message) in [
-            ("13:16:04", "客户端已启动"),
+            ("13:16:04", STARTUP_LOG),
             ("13:16:05", "已是最新版本"),
             ("13:17:52", "登录失败，请检查账号和验证码"),
             ("13:18:21", "登录成功"),

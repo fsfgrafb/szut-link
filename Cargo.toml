@@ -1,6 +1,6 @@
 [package]
 name="szut-link"
-version="1.0.4"
+version="1.0.5"
 autobins=false
 build="tools/build/gui.rs"
 edition="2024"

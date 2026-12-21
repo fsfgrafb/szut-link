@@ -18,6 +18,7 @@ pub fn init(app: &str) {
     } else {
         eprintln!("Cannot create log directory {}", dir.display());
     }
+    log(&format!("{app} v{} started", env!("CARGO_PKG_VERSION")));
 }
 fn append(dir: &std::path::Path, line: &str) -> std::io::Result<()> {
     let path = dir.join("current.log");

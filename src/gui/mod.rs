@@ -38,6 +38,7 @@ enum SignOut {
     Expired,
     Invalid,
 }
+const STARTUP_LOG: &str = concat!("客户端已启动，版本 v", env!("CARGO_PKG_VERSION"));
 const NEED_ADMIN: &str = "未获得管理员权限，转发已暂停";
 
 struct App {
@@ -181,7 +182,7 @@ impl App {
             chart_visible: false,
             exit: false,
         };
-        app.log(w, "客户端已启动");
+        app.log(w, STARTUP_LOG);
         w.set_peers(model(app.peers.clone()));
         if let Some(peer) = app.peers.get(index) {
             w.set_current(peer.clone());
@@ -1411,11 +1412,12 @@ fn exit_is_logged_once_when_session_ends() {
     ));
     {
         let log = SessionLog(path.clone());
-        log.append(&chrono::Local::now(), "客户端已启动").unwrap();
+        log.append(&chrono::Local::now(), STARTUP_LOG).unwrap();
         assert!(!fs::read_to_string(&path).unwrap().contains("客户端已退出"));
     }
     let text = fs::read_to_string(&path).unwrap();
     fs::remove_file(&path).unwrap();
+    assert!(text.contains(concat!("v", env!("CARGO_PKG_VERSION"))));
     assert_eq!(text.matches("客户端已退出").count(), 1);
     assert!(text.trim_end().ends_with("客户端已退出"));
 }
