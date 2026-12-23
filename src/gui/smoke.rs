@@ -427,6 +427,26 @@ pub(super) fn offline(w: Desktop) -> Result<()> {
     click(358., 72.);
     click(75., nav_y);
     ensure!(w.get_page() == 0, "首页点击失败");
+    // A two-tab jump must start moving immediately and finish with just a fade.
+    // Sample the static node selector with Slint's clock, independent of render time.
+    let selector = || -> Result<_> {
+        let frame = w.window().take_snapshot()?;
+        let row = |y: usize| y * frame.height() as usize / 560 * frame.width() as usize * 4;
+        Ok(frame.as_bytes()[row(64)..row(114)].to_vec())
+    };
+    let first = selector()?;
+    let start = i_slint_core::animations::current_tick();
+    i_slint_core::animations::update_animations(start + Duration::from_millis(33));
+    ensure!(first != selector()?, "跨页切换时正文起步停顿");
+    i_slint_core::animations::update_animations(start + Duration::from_millis(160));
+    let tail = selector()?;
+    settle()?; // Let the platform clock catch up before the next interaction.
+    ensure!(
+        tail.iter()
+            .zip(selector()?)
+            .all(|(a, b)| a.abs_diff(b) <= 12),
+        "切页收尾时正文仍有像素跳动"
+    );
     let expected = [
         ("power", 0),
         ("page", 1),

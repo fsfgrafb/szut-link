@@ -42,11 +42,14 @@ component ChoiceStrip inherits Rectangle {
     in property<length> gap:6px;
     out property<length> step:(self.width + gap) / max(1, labels.length);
     out property<length> cell-width:step - gap;
+    in property<duration> slide-duration:180ms;
+    in property<length> target-x:step * selected;
+    out property<float> remaining:(target-x - marker.x) / step;
     callback choose(int);
-    Rectangle {
-        x:root.step * root.selected;width:root.cell-width;height:100%;
+    marker := Rectangle {
+        x:root.target-x;width:root.cell-width;height:100%;
         border-radius:root.border-radius;background:root.highlight;
-        animate x {duration:180ms;easing:cubic-bezier(0.2,0,0.2,1);}
+        animate x {duration:root.slide-duration;easing:cubic-bezier(0.2,0,0.2,1);}
     }
     @children
     for name[i] in root.labels: TouchArea {
@@ -147,13 +150,14 @@ export component Desktop inherits Window {
         if node-popup.is-open { node-popup.close(); }
     }
     changed page => { root.close-nodes(); root.clear-log-selection(); }
-    // Only the presentation trails the selection. Quick clicks can retarget
-    // the current animation without queuing work or delaying page changes.
-    private property<float> page-cursor: page;
+    // Follow the navigation highlight even on a two-tab jump or a reversal.
+    // Let the slide settle before the fade ends. Move text and borders together
+    // in physical pixels so neither can drift by a pixel on the final frame.
+    private property<length> slide: 4px * pages.remaining * abs(pages.remaining);
+    private property<length> page-x: inset + round(slide / 1phx) * 1phx;
     private property<float> form-cursor: tab == 0 ? 0 : 1;
     private property<float> login-cursor: login ? 1 : 0;
-    animate page-cursor, form-cursor, login-cursor {duration:190ms;easing:cubic-bezier(0.2,0,0.2,1);}
-    private property<float> slide: clamp(page - page-cursor, -1, 1);
+    animate form-cursor, login-cursor {duration:190ms;easing:cubic-bezier(0.2,0,0.2,1);}
     private property<float> auth-slide: (login ? 1 : 0) - login-cursor;
     private property<float> form-slide: (tab == 0 ? 0 : 1) - form-cursor;
     // The two code methods share the same editor. Swap its contents at the
@@ -283,8 +287,7 @@ export component Desktop inherits Window {
     }
     home := Rectangle {
         visible: root.page == 0 && (!root.login || root.direct-available);
-        x:root.inset + 8px * root.slide;y:64px;width:root.body-width;height:nav.y - self.y;
-        opacity:1 - 0.25 * abs(root.slide);
+        x:root.page-x;y:64px;width:root.body-width;height:nav.y - self.y;
         property<length> node-columns: node-selector.width - 14px;
         node-selector := Rectangle {
             x:0;y:0;width:100%;height:50px;background:root.panel;border-radius:14px;
@@ -407,9 +410,9 @@ export component Desktop inherits Window {
         }
     }
     if page == 0 && login : login-page := Rectangle {
-        x:root.inset + 8px * root.slide;y:(root.direct-available ? 126px : 82px) + 6px * root.auth-slide;
+        x:root.page-x;y:(root.direct-available ? 126px : 82px) + 6px * root.auth-slide;
         width:root.body-width;height:nav.y - self.y;
-        opacity:1 - 0.25 * max(abs(root.slide),abs(root.auth-slide));
+        opacity:1 - 0.25 * abs(root.auth-slide);
         Rectangle {
             y:0;height:50px;width:100%;background:root.soft;border-radius:14px;
             tabs := ChoiceStrip {
@@ -592,8 +595,7 @@ export component Desktop inherits Window {
         }
     }
     if page==1 : Rectangle {
-        x:root.inset + 8px * root.slide;y:62px;width:root.body-width;height:nav.y - self.y - 16px;
-        opacity:1 - 0.25 * abs(root.slide);
+        x:root.page-x;y:62px;width:root.body-width;height:nav.y - self.y - 16px;
         log-toolbar := HorizontalLayout {
             x:0;y:0;width:100%;height:30px;spacing:0px;
             Text {
@@ -739,8 +741,7 @@ export component Desktop inherits Window {
         }
     }
     if page==2 : settings := Rectangle {
-        x:root.inset + 8px * root.slide;y:62px;width:root.body-width;height:nav.y - self.y;
-        opacity:1 - 0.25 * abs(root.slide);
+        x:root.page-x;y:62px;width:root.body-width;height:nav.y - self.y;
         settings-toolbar := HorizontalLayout {
             x:0;y:0;width:100%;height:30px;
             Text {
@@ -830,6 +831,11 @@ export component Desktop inherits Window {
             }
         }
     }
+    // Fade the whole page together without changing the opacity of each child.
+    Rectangle {
+        x:1px;y:50px;width:parent.width - 2px;height:nav.y - self.y;
+        background:root.canvas.with-alpha(0.3 * abs(pages.remaining));
+    }
     nav := Rectangle {
         y:parent.height - self.height;height:60px;width:100%;background:root.panel;
         border-bottom-left-radius:18px;border-bottom-right-radius:18px;
@@ -837,11 +843,14 @@ export component Desktop inherits Window {
         pages := ChoiceStrip {
             x:12px;y:9px;width:parent.width - 24px;height:42px;
             labels:["首页","日志","设置"];selected:root.page;
+            slide-duration:210ms;
+            target-x:round(self.step * self.selected / 1phx) * 1phx;
             border-radius:11px;highlight:root.dark ? #29394d : #e6effb;
             choose(i)=>{root.page=i;root.action("page",i);}
             for name[i] in pages.labels: Rectangle {
                 x:i * pages.step;width:pages.cell-width;height:100%;
                 property<color> tint:pages.selected==i ? root.accent : root.muted;
+                animate tint {duration:140ms;easing:ease-out;}
                 Image {
                     x:(parent.width - 62px) / 2;y:11px;width:20px;height:20px;
                     source:i==0 ? @image-url("icons/home.svg") : i==1 ? @image-url("icons/logs.svg") : @image-url("icons/settings.svg");
