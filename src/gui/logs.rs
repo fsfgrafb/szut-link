@@ -243,7 +243,14 @@ fn tone(message: &str) -> LogTone {
         "未获得管理员权限",
     ]) {
         LogTone::Error
-    } else if contains(&["成功", "已连接", "已续期", "已验证", "已是最新版本"]) {
+    } else if contains(&[
+        "成功",
+        "已连接",
+        "已续期",
+        "已验证",
+        "已更新至",
+        "已是最新版本",
+    ]) {
         LogTone::Success
     } else {
         LogTone::Normal

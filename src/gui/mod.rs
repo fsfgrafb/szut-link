@@ -1302,9 +1302,6 @@ pub fn run() -> Result<()> {
     if app.visible {
         w.show()?;
     }
-    if !smoke {
-        updater::confirm_startup();
-    }
 
     if let Err(e) = app.start(&w) {
         app.log(&w, &e.to_string());

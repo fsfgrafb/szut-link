@@ -8,20 +8,21 @@ pub(super) fn awaiting_confirmation() -> bool {
             .is_ok_and(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
-pub(super) fn confirm_startup() {
-    if !awaiting_confirmation() {
-        return;
+// The installer removes the receipt after cleaning up the old signature.
+// Do not stage another package while that cleanup can still delete its files.
+fn confirm_install(receipt: &std::path::Path, timeout: Duration) -> bool {
+    if fs::write(receipt, env!("CARGO_PKG_VERSION")).is_err() {
+        return false;
     }
-    let Ok(path) = env::current_exe() else {
-        return;
-    };
-    let id = env::var("SZUT_CONFIRM").unwrap();
-    let receipt = path
-        .with_file_name(".szut-update")
-        .join(format!("started-{id}"));
-    slint::Timer::single_shot(Duration::from_millis(700), move || {
-        let _ = fs::write(receipt, env!("CARGO_PKG_VERSION"));
-    });
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        match receipt.try_exists() {
+            Ok(false) => return true,
+            Ok(true) => thread::sleep(Duration::from_millis(100)),
+            Err(_) => return false,
+        }
+    }
+    false
 }
 fn command(action: &str) -> Command {
     let mut c = Command::new(
@@ -107,7 +108,9 @@ fn handoff(mut installer: Command) -> bool {
 }
 
 pub fn start(app: &App) -> bool {
-    if awaiting_confirmation() || !app.flags[2] {
+    let confirming = awaiting_confirmation();
+    let enabled = app.flags[2];
+    if !confirming && !enabled {
         return false;
     }
     let tx = app.update_tx.clone();
@@ -125,18 +128,32 @@ pub fn start(app: &App) -> bool {
     }
     let source = app.cfg.settings.update.source.clone();
     let retry = app.state.join(format!("update-check-failed-{source}"));
-    thread::spawn(move || {
-        if fs::remove_file(stage.join("warning")).is_ok() {
+    let check = move || {
+        if confirming {
+            let id = env::var("SZUT_CONFIRM").unwrap();
+            if !confirm_install(
+                &stage.join(format!("started-{id}")),
+                Duration::from_secs(30),
+            ) {
+                let _ = tx.send("未能确认更新结果，已跳过本次检查".into());
+                return;
+            }
+            let _ = tx.send(concat!("已更新至 v", env!("CARGO_PKG_VERSION")).into());
+            if !enabled {
+                return;
+            }
+        } else if fs::remove_file(stage.join("warning")).is_ok() {
             let _ = tx.send("更新未安装，保留当前版本".into());
             let _ = fs::write(&retry, b"");
             return;
         }
         // Avoid repeating the same failed network request on every restart.
-        if fs::metadata(&retry)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age < Duration::from_secs(3600))
+        if !confirming
+            && fs::metadata(&retry)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age < Duration::from_secs(3600))
         {
             return;
         }
@@ -151,13 +168,46 @@ pub fn start(app: &App) -> bool {
             let _ = fs::write(retry, b"");
         }
         let _ = tx.send(check_message(&source, code, stage.join("ready").is_file()));
-    });
+    };
+    if confirming {
+        // Only acknowledge startup once the UI is processing events.
+        slint::Timer::single_shot(Duration::from_millis(700), move || {
+            thread::spawn(check);
+        });
+    } else {
+        thread::spawn(check);
+    }
     false
 }
 
 #[cfg(test)]
 mod tests {
-    use super::check_message;
+    use super::*;
+
+    #[test]
+    fn update_waits_for_installer_cleanup() {
+        let path = env::temp_dir().join(format!("szut-receipt-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        assert!(!confirm_install(&path, Duration::ZERO));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            env!("CARGO_PKG_VERSION")
+        );
+        fs::remove_file(&path).unwrap();
+        let receipt = path.clone();
+        let installer = thread::spawn(move || {
+            for _ in 0..100 {
+                if fs::read_to_string(&receipt).as_deref().ok() == Some(env!("CARGO_PKG_VERSION")) {
+                    fs::remove_file(receipt).unwrap();
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("missing startup receipt");
+        });
+        assert!(confirm_install(&path, Duration::from_secs(3)));
+        installer.join().unwrap();
+    }
 
     #[test]
     fn successful_check_distinguishes_current_and_staged_versions() {

@@ -11,7 +11,7 @@ triggers:
       precise:
         - Cargo.toml
 variables:
-  LINK_VERSION: '1.0.5'
+  LINK_VERSION: '1.0.6'
 stages:
   - name: fetch
     displayName: 拉取 GitHub 正式版
